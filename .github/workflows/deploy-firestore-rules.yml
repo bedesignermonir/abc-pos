@@ -1,12 +1,14 @@
 name: Deploy Firestore Rules
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
     paths:
       - 'firestore.rules'
       - 'firebase.json'
+      - '.github/workflows/deploy-firestore-rules.yml'
 
 jobs:
   deploy-rules:
@@ -23,7 +25,15 @@ jobs:
       - name: Install Firebase CLI
         run: npm install -g firebase-tools
 
-      - name: Deploy Firestore Rules
+      - name: Authenticate & Deploy Firestore Rules
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: firebase deploy --only firestore:rules --project abc-pos-webapp
+        run: |
+          if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
+            echo "FIREBASE_SERVICE_ACCOUNT secret is missing or empty."
+            exit 1
+          fi
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > /tmp/service-account.json
+          export GOOGLE_APPLICATION_CREDENTIALS="/tmp/service-account.json"
+          firebase deploy --only firestore:rules --project abc-pos-webapp
+          rm -f /tmp/service-account.json
