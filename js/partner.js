@@ -391,24 +391,29 @@ function savePartnerSale(event) {
     if (!navigator.onLine) {
       return showToast('ইন্টারনেট সংযোগ নেই! আপনার হিসাব বা সেলস ক্লাউডে সিঙ্ক করার জন্য ইন্টারনেট সংযোগ প্রয়োজন।', 'error');
     }
-    const batch = db.batch();
-    batch.set(getPartnerSalesRef().doc(saleId), sale);
-    // নতুন ব্যালেন্স সরাসরি সংখ্যা লিখি — FieldValue.increment ব্যবহার করলে
-    // Firestore security rules-এ matchingSaleLedger মিল না করে "Missing or insufficient permissions" দেয়
-    const cashDelta = paymentType === 'cash' ? Number((draft.total - draft.partnerShare).toFixed(2)) : 0;
-    const newOperationalBalance = Number((safeNum(businessCashBalance) + cashDelta).toFixed(2));
-    batch.update(getBusinessRef(), {
-      operationalCashBalance: newOperationalBalance,
-      lastLedgerId: saleId,
-      lastLedgerType: 'partner_sale',
-      updatedAt: new Date().toISOString()
-    });
+    const cashDelta = paymentType === 'cash'
+      ? Number((safeNum(draft.total) - safeNum(draft.partnerShare)).toFixed(2)) : 0;
+    const applySaleWrites = (batch) => {
+      batch.set(getPartnerSalesRef().doc(saleId), sale);
+      batch.update(getBusinessRef(), {
+        operationalCashBalance: firebase.firestore.FieldValue.increment(cashDelta),
+        lastLedgerId: saleId,
+        lastLedgerType: 'partner_sale',
+        updatedAt: new Date().toISOString()
+      });
+      if (dueCreditor) batch.set(getCreditorsRef().doc(String(dueCreditor.id)), dueCreditor);
+    };
+    // প্রতিবার নতুন ব্যাচ তৈরি হয় — টোকেন রিফ্রেশের পর রিট্রাইও কাজ করবে
+    trackFirestoreWrite(() => {
+      const batch = db.batch();
+      applySaleWrites(batch);
+      return batch.commit();
+    }, 'পার্টনার বিক্রয়');
     if (dueCreditor) {
-      batch.set(getCreditorsRef().doc(String(dueCreditor.id)), dueCreditor);
       creditors.unshift(dueCreditor);
       saveCreditors();
     }
-    trackFirestoreWrite(() => batch.commit(), 'পার্টনার বিক্রয়');
+    businessCashBalance = Math.max(0, Number((safeNum(businessCashBalance) + cashDelta).toFixed(2)));
     document.getElementById('partnerSaleForm').reset();
     document.getElementById('partnerItemsContainer').replaceChildren();
     addPartnerSaleItem();
@@ -451,18 +456,22 @@ function savePartnerExpense(event) {
     if (!navigator.onLine) {
       return showToast('ইন্টারনেট সংযোগ নেই! আপনার হিসাব বা সেলস ক্লাউডে সিঙ্ক করার জন্য ইন্টারনেট সংযোগ প্রয়োজন।', 'error');
     }
-    const batch = db.batch();
-    batch.set(getPartnerExpensesRef().doc(expenseId), expense);
-    // নতুন ব্যালেন্স সরাসরি সংখ্যা — increment ব্যবহার করলে matchingExpenseLedger rule fail করে
-    const newExpenseBalance = Number((safeNum(businessCashBalance) - amount).toFixed(2));
-    batch.update(getBusinessRef(), {
-      operationalCashBalance: newExpenseBalance,
-      lastLedgerId: expenseId,
-      lastLedgerType: 'partner_expense',
-      updatedAt: new Date().toISOString()
-    });
-
-    trackFirestoreWrite(() => batch.commit(), 'পার্টনার খরচ');
+    // ইনক্রিমেন্ট হলে matchingExpenseLedger সার্ভারের মানের সঙ্গে সর্বদা মেলে
+    const applyExpenseWrites = (batch) => {
+      batch.set(getPartnerExpensesRef().doc(expenseId), expense);
+      batch.update(getBusinessRef(), {
+        operationalCashBalance: firebase.firestore.FieldValue.increment(-amount),
+        lastLedgerId: expenseId,
+        lastLedgerType: 'partner_expense',
+        updatedAt: new Date().toISOString()
+      });
+    };
+    // প্রতিবার নতুন ব্যাচ — রিট্রাই নিরাপদ
+    trackFirestoreWrite(() => {
+      const batch = db.batch();
+      applyExpenseWrites(batch);
+      return batch.commit();
+    }, 'পার্টনার খরচ');
 
     // লোকাল ডেটা আপডেট করা হচ্ছে যাতে ফায়ারবেসের রেসপন্স আসার আগেই স্ক্রিনে পরিবর্তন দেখা যায়
     partnerExpenses.unshift({ ...expense, docId: expenseId });

@@ -6,7 +6,7 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // মাস্টার এডমিন চেক (ইমেইল ভেরিফিকেশন সহ বা সরাসরি ইমেইল ম্যাচ)
+    // মাস্টার এডমিন চেক (ইমেইল ম্যাচ অথবা নির্দিষ্ট UID)
     function isMasterAdmin() {
       return signedIn()
         && (request.auth.token.email == 'clkmonir@gmail.com'
@@ -17,33 +17,61 @@ service cloud.firestore {
       allow read, write: if isMasterAdmin();
     }
 
-    // অনুমোদিত এডমিন চেক (মাস্টার এডমিন অথবা ডাটাবেজে এপ্রুভড এডমিন)
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    // অ্যাকাউন্ট "approved" কিনা — accountStatus অথবা status যেটাই থাকুক
+    // (ডক না থাকলে বা টেক্সট না হলে error না দিয়ে false)
+    function isApprovedProfile(uid) {
+      let p = userPath(uid);
+      return exists(p)
+        && get(p).data.get('accountStatus', get(p).data.get('status', '')) is string
+        && get(p).data.get('accountStatus', get(p).data.get('status', '')).lower() == 'approved';
+    }
+
+    function profileRole(uid) {
+      let p = userPath(uid);
+      let role = exists(p) ? get(p).data.get('role', '') : '';
+      return role is string ? role.lower() : '';
+    }
+
     function isApprovedAdmin() {
       return isMasterAdmin() || (signedIn()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'approved'
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'Admin');
+        && isApprovedProfile(request.auth.uid)
+        && profileRole(request.auth.uid) == 'admin');
     }
 
     function canManageTenant() {
       return isApprovedAdmin();
     }
 
-    // আপডেট করা isActivePartner: মাস্টার এডমিন, বিজনেস ওনার অথবা মেম্বার হিসেবে একটিভ থাকলে পাস করবে
+    // সক্রিয় পার্টনার/স্টাফ: মাস্টার এডমিন, বিজনেস ওনার, active member ডক,
+    // অথবা একই tenant-এ অনুমোদিত পার্টনার প্রোফাইল (members ডক হারিয়ে গেলেও কাজ করবে)
     function isActivePartner(tenantId) {
       let businessPath = /databases/$(database)/documents/businesses/$(tenantId);
       let memberPath = /databases/$(database)/documents/businesses/$(tenantId)/members/$(request.auth.uid);
-      
+
       return signedIn() && (
         isMasterAdmin()
-        || (exists(businessPath) && get(businessPath).data.ownerUid == request.auth.uid)
-        || (exists(memberPath) && get(memberPath).data.status == 'active')
+        || (exists(businessPath) && get(businessPath).data.get('ownerUid', '') == request.auth.uid)
+        || (exists(memberPath)
+          && get(memberPath).data.get('status', '') is string
+          && get(memberPath).data.get('status', '').lower() in ['active', 'approved'])
+        || (isApprovedProfile(request.auth.uid)
+          && profileRole(request.auth.uid) in ['partner', 'partner/staff', 'staff']
+          && get(userPath(request.auth.uid)).data.get('tenantId', tenantId) == tenantId)
       );
     }
 
-    // সংখ্যা নিরাপদ রাখার জন্য হেল্পার ফাংশন
+    // সংখ্যা ছাড়া অন্য কিছু এলে ক্র্যাশ না করে ০ ধরে নেয়
     function safeNum(val) {
       return val is number ? val : 0;
+    }
+
+    // JS/DB-তে ২ দশমিক ঘরে রাউন্ডিং হওয়ায় ভাসমান-বিন্দুর সামান্য পার্থক্য সহনীয়
+    function approxEq(a, b) {
+      return (a - b) < 0.01 && (b - a) < 0.01;
     }
 
     function matchingSaleLedger(tenantId) {
@@ -51,12 +79,13 @@ service cloud.firestore {
       return request.resource.data.lastLedgerType == 'partner_sale'
         && !exists(salePath)
         && existsAfter(salePath)
-        && getAfter(salePath).data.partnerUid == request.auth.uid
-        && safeNum(request.resource.data.operationalCashBalance)
-          == safeNum(resource.data.operationalCashBalance)
-            + (getAfter(salePath).data.paymentType == 'cash'
-              ? safeNum(getAfter(salePath).data.total) - safeNum(getAfter(salePath).data.partnerShare)
-              : 0);
+        && getAfter(salePath).data.get('partnerUid', '') == request.auth.uid
+        && approxEq(
+          safeNum(request.resource.data.get('operationalCashBalance', 0)),
+          safeNum(resource.data.get('operationalCashBalance', 0))
+            + (getAfter(salePath).data.get('paymentType', '') == 'cash'
+              ? safeNum(getAfter(salePath).data.get('total', 0)) - safeNum(getAfter(salePath).data.get('partnerShare', 0))
+              : 0));
     }
 
     function matchingExpenseLedger(tenantId) {
@@ -64,9 +93,11 @@ service cloud.firestore {
       return request.resource.data.lastLedgerType == 'partner_expense'
         && !exists(expensePath)
         && existsAfter(expensePath)
-        && getAfter(expensePath).data.partnerUid == request.auth.uid
-        && safeNum(request.resource.data.operationalCashBalance)
-          == safeNum(resource.data.operationalCashBalance) - safeNum(getAfter(expensePath).data.amount);
+        && getAfter(expensePath).data.get('partnerUid', '') == request.auth.uid
+        && approxEq(
+          safeNum(request.resource.data.get('operationalCashBalance', 0)),
+          safeNum(resource.data.get('operationalCashBalance', 0))
+            - safeNum(getAfter(expensePath).data.get('amount', 0)));
     }
 
     // ইউজার প্রোফাইল কালেকশন
@@ -91,24 +122,25 @@ service cloud.firestore {
 
       allow delete: if isMasterAdmin();
 
+      // নিজের ব্যক্তিগত কালেকশন — approved পার্টনারও (due বিক্রির পাওনাদার সহ) লিখতে পারবে
       match /sales/{recordId} {
-        allow read, write: if isMasterAdmin() || (request.auth.uid == userId && isApprovedAdmin());
+        allow read, write: if isMasterAdmin() || request.auth.uid == userId;
       }
 
       match /expenses/{recordId} {
-        allow read, write: if isMasterAdmin() || (request.auth.uid == userId && isApprovedAdmin());
+        allow read, write: if isMasterAdmin() || request.auth.uid == userId;
       }
 
       match /creditors/{recordId} {
-        allow read, write: if isMasterAdmin() || (request.auth.uid == userId && isApprovedAdmin());
+        allow read, write: if isMasterAdmin() || request.auth.uid == userId;
       }
 
       match /cash_register/{recordId} {
-        allow read, write: if isMasterAdmin() || (request.auth.uid == userId && isApprovedAdmin());
+        allow read, write: if isMasterAdmin() || request.auth.uid == userId;
       }
 
       match /settings/{settingId} {
-        allow read, write: if isMasterAdmin() || (request.auth.uid == userId && isApprovedAdmin());
+        allow read, write: if isMasterAdmin() || request.auth.uid == userId;
       }
     }
 
@@ -116,12 +148,18 @@ service cloud.firestore {
     match /businesses/{tenantId} {
       allow read: if canManageTenant() || isActivePartner(tenantId);
       allow create, delete: if isMasterAdmin();
+
+      // পার্টনার শুধু ব্যালেন্স/লেজার-লিঙ্ক আপডেট করতে পারে; শর্ত পূরণ হলে কখনো ভুলভাবে রিজেক্ট হবে না
       allow update: if isMasterAdmin()
         || (isActivePartner(tenantId)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'operationalCashBalance', 'lastLedgerId', 'lastLedgerType', 'updatedAt'
           ])
-          && request.resource.data.operationalCashBalance >= 0
+          && request.resource.data.get('operationalCashBalance', -1) is number
+          && request.resource.data.get('operationalCashBalance', -1) >= 0
+          && request.resource.data.get('lastLedgerType', '') in ['partner_sale', 'partner_expense']
+          && request.resource.data.get('lastLedgerId', '') is string
+          && request.resource.data.lastLedgerId.size() > 0
           && (matchingSaleLedger(tenantId) || matchingExpenseLedger(tenantId)));
 
       match /members/{memberId} {
@@ -132,29 +170,33 @@ service cloud.firestore {
 
       match /partner_sales/{saleId} {
         allow read: if canManageTenant()
-          || (isActivePartner(tenantId) && resource.data.partnerUid == request.auth.uid);
+          || (isActivePartner(tenantId) && resource.data.get('partnerUid', '') == request.auth.uid);
         allow create: if isActivePartner(tenantId)
-          && request.resource.data.partnerUid == request.auth.uid
-          && request.resource.data.settled == false;
-        allow update, delete: if canManageTenant() 
-          || (isActivePartner(tenantId) && resource.data.partnerUid == request.auth.uid
-            && (!resource.data.keys().hasAny(['settled']) || resource.data.settled == false));
+          && request.resource.data.get('partnerUid', '') == request.auth.uid
+          && request.resource.data.get('settled', false) == false
+          && request.resource.data.get('total', 0) is number
+          && request.resource.data.get('partnerShare', 0) is number;
+        allow update, delete: if canManageTenant()
+          || (isActivePartner(tenantId) && resource.data.get('partnerUid', '') == request.auth.uid
+            && resource.data.get('settled', false) == false);
       }
 
       match /partner_expenses/{expenseId} {
         allow read: if canManageTenant()
-          || (isActivePartner(tenantId) && resource.data.partnerUid == request.auth.uid);
+          || (isActivePartner(tenantId) && resource.data.get('partnerUid', '') == request.auth.uid);
         allow create: if isActivePartner(tenantId)
-          && request.resource.data.partnerUid == request.auth.uid
-          && request.resource.data.settled == false;
-        allow update, delete: if canManageTenant() 
-          || (isActivePartner(tenantId) && resource.data.partnerUid == request.auth.uid
-            && (!resource.data.keys().hasAny(['settled']) || resource.data.settled == false));
+          && request.resource.data.get('partnerUid', '') == request.auth.uid
+          && request.resource.data.get('settled', false) == false
+          && request.resource.data.get('amount', 0) is number
+          && request.resource.data.amount > 0;
+        allow update, delete: if canManageTenant()
+          || (isActivePartner(tenantId) && resource.data.get('partnerUid', '') == request.auth.uid
+            && resource.data.get('settled', false) == false);
       }
 
       match /settlements/{settlementId} {
         allow read: if canManageTenant()
-          || (isActivePartner(tenantId) && resource.data.partnerUid == request.auth.uid);
+          || (isActivePartner(tenantId) && resource.data.get('partnerUid', '') == request.auth.uid);
         allow create, update, delete: if canManageTenant();
       }
     }

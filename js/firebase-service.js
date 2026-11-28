@@ -58,7 +58,11 @@ let _tenantRecoveryTimer = null;
 
 let _tenantRecoveryNoticeShown = false;
 
+let _tenantRecoverySlowTimer = null;
+
 const MAX_TENANT_RECOVERY_ATTEMPTS = 2;
+
+const TENANT_RECOVERY_SLOW_DELAY = 60000;
 
 function getUserRef(uid = currentUserId) {
   if (!uid) throw new Error('ব্যবহারকারী লগইন করেননি');
@@ -174,6 +178,8 @@ function showPermissionDeniedAlert(label) {
 function resetTenantPermissionRecovery(uid) {
   if (_tenantRecoveryTimer) clearTimeout(_tenantRecoveryTimer);
   _tenantRecoveryTimer = null;
+  if (_tenantRecoverySlowTimer) clearTimeout(_tenantRecoverySlowTimer);
+  _tenantRecoverySlowTimer = null;
   _tenantRecoveryUid = uid || null;
   _tenantRecoveryAttempts = 0;
   _tenantRecoveryInFlight = false;
@@ -191,6 +197,8 @@ function autoReauthenticateTenantMembership() {
       _tenantRecoveryNoticeShown = true;
       showPermissionDeniedAlert('পার্টনার সিঙ্ক');
     }
+    // চিরস্থায়ীভাবে আটকে যাবে না — হারিয়ে যাওয়া Listen স্ট্রিম/টোকেন এক মিনিট পর আবার নিজে থেকেই যাচাই হবে
+    scheduleTenantSlowRecovery(refreshUser.uid);
     return;
   }
 
@@ -206,6 +214,7 @@ async function runTenantPermissionRecovery(uid) {
   if (_tenantRecoveryInFlight || !auth.currentUser || auth.currentUser.uid !== uid || currentUserId !== uid) return;
   _tenantRecoveryInFlight = true;
   try {
+    await db.enableNetwork().catch(() => { });
     await auth.currentUser.getIdToken(true);
     const profileSnapshot = await getUserRef(uid).get();
     if (currentUserId !== uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
@@ -238,9 +247,22 @@ async function runTenantPermissionRecovery(uid) {
   } catch (error) {
     console.warn('[reauth] tenant membership re-check failed:', error && (error.code || error.message));
     setSyncStatus('error', 'অনুমতি সমস্যা · Firestore Rules ও সক্রিয় সদস্যপদ যাচাই করুন');
+    if (currentUserId === uid) scheduleTenantSlowRecovery(uid);
   } finally {
     _tenantRecoveryInFlight = false;
   }
+}
+
+// ধীর (৬০ সেকেন্ড) ব্যাকগ্রাউন্ড পুনরুদ্ধার — একবারই চলে, অ্যালার্ট স্প্যাম করে না
+function scheduleTenantSlowRecovery(uid) {
+  if (!uid || _tenantRecoverySlowTimer) return;
+  _tenantRecoverySlowTimer = setTimeout(() => {
+    _tenantRecoverySlowTimer = null;
+    if (!currentUserId || currentUserId !== uid || !navigator.onLine) return;
+    _tenantRecoveryAttempts = 0;
+    _tenantRecoveryInFlight = false;
+    void autoReauthenticateTenantMembership();
+  }, TENANT_RECOVERY_SLOW_DELAY);
 }
 
 function handleFirestoreSyncError(label, error) {
@@ -659,18 +681,36 @@ function trackFirestoreWrite(writeOperation, label) {
   if (!currentUserId) return true;
   setSyncStatus(navigator.onLine ? 'pending' : 'offline',
     navigator.onLine ? 'ডেটা Firebase-এ সিঙ্ক হচ্ছে…' : 'ডেটা লোকালি সেভ · সংযোগ এলে সিঙ্ক হবে');
-  Promise.resolve(firestorePersistenceReady).then(() => writeOperation()).then(() => {
-    checkSyncStatus();
-  }).catch(error => {
-    console.warn('Firestore ' + label + ' write remains unsynced:', error);
-    if (isFirestoreOfflineError(error)) {
-      setSyncStatus(navigator.onLine ? 'pending' : 'offline',
-        'ডেটা লোকালি সেভ · সংযোগ হলে Firebase-এ সিঙ্ক হবে');
-      scheduleFirestoreReconnect();
-    } else {
+  const runWrite = (isRetry) => Promise.resolve(firestorePersistenceReady)
+    .then(() => writeOperation())
+    .then(() => { checkSyncStatus(); })
+    .catch(async error => {
+      // স্টেল/মেয়াদোত্তীর্ণ আইডি টোকেন হলে একবার রিফ্রেশ করে আবার চেষ্টা — লেখা চিরকাল আটকে থাকে না
+      if (isFirestorePermissionError(error) && !isRetry && auth.currentUser) {
+        console.warn('Firestore ' + label + ' write permission-denied; refreshing token and retrying once:',
+          error && (error.code || error.message));
+        try {
+          await auth.currentUser.getIdToken(true);
+        } catch (tokenError) {
+          console.warn('Firestore token refresh before retry failed:', tokenError && (tokenError.code || tokenError.message));
+        }
+        if (currentUserId) return runWrite(true);
+        return;
+      }
+      console.warn('Firestore ' + label + ' write remains unsynced:', error);
+      if (isFirestoreOfflineError(error)) {
+        setSyncStatus(navigator.onLine ? 'pending' : 'offline',
+          'ডেটা লোকালি সেভ · সংযোগ হলে Firebase-এ সিঙ্ক হবে');
+        scheduleFirestoreReconnect();
+        return;
+      }
+      if (isFirestorePermissionError(error)) {
+        setSyncStatus('error', 'অনুমতি সমস্যা · সেশন ও সদস্যপদ যাচাই হচ্ছে…');
+        void autoReauthenticateTenantMembership();
+      }
       showFirestoreOperationError(error, label + ' Firebase-এ সিঙ্ক হয়নি');
-    }
-  });
+    });
+  void runWrite(false);
   return true;
 }
 
