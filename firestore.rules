@@ -1,4 +1,6 @@
 rules_version = '2';
+
+// Firestore security rules — abc-pos-webapp
 service cloud.firestore {
   match /databases/{database}/documents {
 
