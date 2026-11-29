@@ -444,9 +444,8 @@ async function attachFirestoreListeners(uid) {
     cashHistoryRecords = snap.docs.map(doc => doc.data());
     renderCashHistory();
     if (cashHistoryRecords.length) {
-      const latest = cashHistoryRecords[0];
-      loadRegister(latest);
-      localStorage.setItem('pos_cash_register', JSON.stringify(latest));
+      // loadRegister নিজেই নোট-কাউন্টসহ রেকর্ড লোকালি সংরক্ষণ করে; পুরোনো স্ন্যাপশট নতুন কাউন্ট মুছে দেয় না
+      loadRegister(cashHistoryRecords[0]);
       updateRegisterTotals();
       updateNetAssetsCard();
     }
@@ -607,9 +606,8 @@ async function refreshFromFirebase() {
     cashHistoryRecords = cashSnap.docs.map(doc => doc.data());
     renderCashHistory();
     if (cashHistoryRecords.length) {
-      const latest = cashHistoryRecords[0];
-      loadRegister(latest);
-      localStorage.setItem('pos_cash_register', JSON.stringify(latest));
+      // নোটভিত্তিক কাউন্ট অপরিবর্তিত রাখতে loadRegister-ই লোকাল স্টোরেজ লেখে
+      loadRegister(cashHistoryRecords[0]);
       updateRegisterTotals();
     }
 

@@ -41,19 +41,68 @@ function logCashAdjustment(entry) {
   try { localStorage.setItem(CASH_ADJUSTMENT_STORAGE_KEY, JSON.stringify(cashAdjustmentLog)); } catch (error) { }
 }
 
-function mirrorExpectedCashToDenominations() {
+// নোটভিত্তিক কাউন্ট (per-denomination note counts) — ইনপুট রি-রেন্ডার হলেও ইউজারের দেওয়া সংখ্যাই মূল সত্য
+let registerDenominationState = null;
+
+function normalizeDenominationCounts(source) {
+  const counts = {};
+  CASH_DENOMS.forEach(d => {
+    counts[d] = Math.max(0, Math.floor(safeNum(source ? source[d] : 0)));
+  });
+  return counts;
+}
+
+function hasDenominationBreakdown(counts) {
+  return CASH_DENOMS.some(d => safeNum(counts && counts[d]) > 0);
+}
+
+function readDenominationCounts() {
+  const counts = {};
+  let anyInput = false;
   CASH_DENOMS.forEach(d => {
     const el = document.getElementById('denom_' + d);
-    if (el) el.value = '';
+    if (el) anyInput = true;
+    const raw = el ? el.value : (registerDenominationState ? registerDenominationState[d] : 0);
+    counts[d] = Math.max(0, Math.floor(safeNum(raw)));
   });
-  let remaining = Math.max(0, roundMoney(expectedCashBalance));
+  // ইনপুট না থাকলেও (রি-রেন্ডার/স্ন্যাপশট) সর্বশেষ জানা নোট-কাউন্ট ধরে রাখা হয়
+  if (anyInput) registerDenominationState = counts;
+  return counts;
+}
+
+function applyDenominationCounts(counts, options) {
+  const opts = options || {};
+  const normalized = normalizeDenominationCounts(counts);
+  registerDenominationState = normalized;
+  if (opts.paintInputs === false) return normalized;
+  CASH_DENOMS.forEach(d => {
+    const el = document.getElementById('denom_' + d);
+    if (el) el.value = normalized[d] > 0 ? String(normalized[d]) : '';
+  });
+  return normalized;
+}
+
+// মোট ক্যাশকে নোটে ভাঙা হয় শুধু তখনই — যখন কোনো নোট-কাউন্ট ব্রেকডাউনই নেই (পুরোনো রেকর্ড)
+function decomposeCashIntoDenominations(total) {
+  const counts = normalizeDenominationCounts(null);
+  let remaining = Math.max(0, roundMoney(total));
   for (let i = CASH_DENOMS.length - 1; i >= 0; i--) {
     const d = CASH_DENOMS[i];
     const count = Math.floor(remaining / d);
+    counts[d] = count;
     remaining = roundMoney(remaining - count * d);
-    const el = document.getElementById('denom_' + d);
-    if (el && count > 0) el.value = String(count);
   }
+  return counts;
+}
+
+function mirrorExpectedCashToDenominations(options) {
+  const opts = options || {};
+  const current = readDenominationCounts();
+  // ইউজার যে নোট-কাউন্ট লিখেছেন তা কখনো মুছে মোট টাকাকে ৳১০০০ নোটে ভাঙা হবে না
+  if (!opts.force && hasDenominationBreakdown(current)) {
+    return applyDenominationCounts(current);
+  }
+  return applyDenominationCounts(decomposeCashIntoDenominations(expectedCashBalance));
 }
 
 function updateExpectedCashPanel() {
@@ -157,12 +206,8 @@ function initializeExpectedCashBalance() {
 
 function buildCashRegisterRecord(extra) {
   const date = localDateKey();
-  const denominations = {};
+  const denominations = readDenominationCounts();
   const balances = {};
-  CASH_DENOMS.forEach(d => {
-    const el = document.getElementById('denom_' + d);
-    denominations[d] = Math.max(0, safeNum(el ? el.value : 0));
-  });
   BALANCE_ACCOUNTS.forEach(a => {
     const el = document.getElementById('bal_' + a.key);
     balances[a.key] = Math.max(0, safeNum(el ? el.value : 0));
@@ -419,6 +464,12 @@ function buildRegisterUI() {
   const denomGrid = document.getElementById('cashDenomGrid');
   const balGrid = document.getElementById('balanceInputGrid');
   if (!denomGrid || !balGrid) return;
+  const preservedDenoms = readDenominationCounts();
+  const preservedBalances = {};
+  BALANCE_ACCOUNTS.forEach(a => {
+    const el = document.getElementById('bal_' + a.key);
+    preservedBalances[a.key] = el ? el.value : '';
+  });
   denomGrid.innerHTML = CASH_DENOMS.map(d => `
 <div class="cash-cell">
   <label for="denom_${d}">৳${toBnNum(d)} টাকা নোট</label>
@@ -429,15 +480,17 @@ function buildRegisterUI() {
   <label for="bal_${a.key}">${a.label}</label>
   <input type="number" id="bal_${a.key}" min="0" step="0.01" placeholder="০" oninput="updateRegisterTotals()">
 </div>`).join('');
+  // রি-রেন্ডারের পরেও ইউজারের দেওয়া নোট-কাউন্ট ও ব্যালেন্স অটুট থাকে
+  applyDenominationCounts(preservedDenoms);
+  BALANCE_ACCOUNTS.forEach(a => {
+    const el = document.getElementById('bal_' + a.key);
+    if (el) el.value = preservedBalances[a.key];
+  });
 }
 
 function registerCashTotal() {
-  let total = 0;
-  CASH_DENOMS.forEach(d => {
-    const el = document.getElementById('denom_' + d);
-    total += d * Math.max(0, safeNum(el ? el.value : 0));
-  });
-  return total;
+  const counts = readDenominationCounts();
+  return CASH_DENOMS.reduce((total, d) => total + d * counts[d], 0);
 }
 
 function registerDigitalTotal() {
@@ -502,16 +555,20 @@ async function saveRegister() {
   }
 }
 
-function parseRegisterMap(value, label) {
+function parseRegisterMapLoose(value) {
   let parsed = value;
   if (typeof parsed === 'string') {
+    if (!parsed.trim()) return null;
     try { parsed = JSON.parse(parsed); }
-    catch (error) { throw new Error(label + ' JSON ত্রুটিপূর্ণ: ' + error.message); }
+    catch (error) { console.warn('রেজিস্টার ম্যাপ পার্স করা যায়নি:', error); return null; }
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(label + ' একটি অবজেক্ট হতে হবে');
-  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   return parsed;
+}
+
+function parseRecordTime(value) {
+  const time = Date.parse(String(value || ''));
+  return isNaN(time) ? 0 : time;
 }
 
 function loadRegister(sourceData) {
@@ -525,10 +582,26 @@ function loadRegister(sourceData) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       throw new Error('ক্যাশ রেজিস্টার রেকর্ডটি সঠিক অবজেক্ট নয়');
     }
-    const denominations = parseRegisterMap(data.denominations, 'Denominations');
-    const balances = parseRegisterMap(data.balances, 'Balances');
+    // ক্লাউডের পুরোনো স্ন্যাপশট এসে লোকালি এইমাত্র সেভ করা নোট-কাউন্ট মুছে দেবে না
+    if (sourceData) {
+      let localRecord = null;
+      try { localRecord = JSON.parse(localStorage.getItem('pos_cash_register') || 'null'); } catch (error) { localRecord = null; }
+      if (localRecord && String(localRecord.id) === String(data.id)
+        && parseRecordTime(localRecord.updatedAt) > parseRecordTime(data.updatedAt)) {
+        return false;
+      }
+    }
+    const recordCashTotal = Math.max(0, roundMoney(
+      data.cashTotal === undefined || data.cashTotal === null ? 0 : data.cashTotal));
+    const savedDenominations = parseRegisterMapLoose(data.denominations);
+    const savedCounts = savedDenominations ? normalizeDenominationCounts(savedDenominations) : null;
+    // রেকর্ডে নোটের সংখ্যা থাকলে হুবহু সেটাই বসানো হয়; অটো ভাঙা হয় না
+    const counts = savedCounts && hasDenominationBreakdown(savedCounts)
+      ? savedCounts
+      : (recordCashTotal > 0 ? decomposeCashIntoDenominations(recordCashTotal) : normalizeDenominationCounts(null));
+    const balances = parseRegisterMapLoose(data.balances) || {};
     const recordExpected = data.expectedCash === undefined || data.expectedCash === null
-      ? safeNum(data.cashTotal) : safeNum(data.expectedCash);
+      ? recordCashTotal : safeNum(data.expectedCash);
     expectedCashBalance = Math.max(0, roundMoney(recordExpected));
     try { localStorage.setItem(EXPECTED_CASH_STORAGE_KEY, String(expectedCashBalance)); } catch (error) { }
     const recordBalancesTotal = BALANCE_ACCOUNTS.reduce((sum, a) => sum + Math.max(0, safeNum(balances[a.key])), 0);
@@ -543,11 +616,10 @@ function loadRegister(sourceData) {
     if (!sourceData) {
       cashHistoryRecords = [data];
       renderCashHistory();
+    } else {
+      try { localStorage.setItem('pos_cash_register', JSON.stringify(data)); } catch (error) { }
     }
-    CASH_DENOMS.forEach(d => {
-      const el = document.getElementById('denom_' + d);
-      if (el) { const v = safeNum(denominations[d]); el.value = v > 0 ? String(v) : ''; }
-    });
+    applyDenominationCounts(counts);
     BALANCE_ACCOUNTS.forEach(a => {
       const el = document.getElementById('bal_' + a.key);
       if (el) { const v = safeNum(balances[a.key]); el.value = v > 0 ? String(v) : ''; }
@@ -560,7 +632,7 @@ function loadRegister(sourceData) {
 }
 
 function resetRegister() {
-  CASH_DENOMS.forEach(d => { const el = document.getElementById('denom_' + d); if (el) el.value = ''; });
+  applyDenominationCounts(normalizeDenominationCounts(null));
   BALANCE_ACCOUNTS.forEach(a => { const el = document.getElementById('bal_' + a.key); if (el) el.value = ''; });
   updateRegisterTotals();
   showToast('🔄 রেজিস্টার রিসেট হয়েছে (সেভ করা পুরোনো রেকর্ড মোবাইলে থাকবে — নতুন মান সেভ করলে আপডেট হবে)');
