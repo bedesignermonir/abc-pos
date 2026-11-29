@@ -1097,75 +1097,56 @@
       color: var(--gray-500);
     }
 
-    /* নতুন বিলের লাইভ লাভ প্রিভিউ */
-    .profit-preview {
-      background: linear-gradient(135deg, #f0fdf4, white);
-      border: 2px solid #bbf7d0;
-      border-radius: 14px;
-      padding: 12px 15px;
-      margin-bottom: 15px;
+    /* হেডারে সিলেক্টেড কাস্টমারের আগের বিক্রয়ের মোট প্রফিট */
+    .bill-card-header {
+      flex-wrap: wrap;
+      row-gap: 8px;
     }
 
-    .profit-preview-head {
-      display: flex;
-      justify-content: space-between;
+    .customer-profit-badge {
+      margin-left: auto;
+      display: inline-flex;
       align-items: center;
-      gap: 8px;
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--gray-700);
-      margin-bottom: 8px;
-    }
-
-    .profit-preview-badge {
-      background: #dcfce7;
-      color: #15803d;
+      gap: 5px;
+      max-width: 100%;
+      padding: 6px 12px;
+      border: 1px solid #bbf7d0;
       border-radius: 999px;
-      padding: 3px 10px;
+      background: #f0fdf4;
+      color: #15803d;
       font-size: 12px;
       font-weight: 700;
+      line-height: 1.4;
+      white-space: nowrap;
     }
 
-    .profit-preview-badge.loss {
-      background: #fee2e2;
+    .customer-profit-badge[hidden] {
+      display: none;
+    }
+
+    .customer-profit-badge .label {
+      font-weight: 600;
+      color: var(--gray-500);
+    }
+
+    .customer-profit-badge .value {
+      color: inherit;
+      font-size: 13px;
+    }
+
+    .customer-profit-badge.loss {
+      border-color: #fecaca;
+      background: #fef2f2;
       color: #b91c1c;
     }
 
-    .profit-preview-row {
-      display: flex;
-      justify-content: space-between;
-      gap: 10px;
-      font-size: 13px;
-      color: var(--gray-500);
-      padding: 3px 0;
-    }
-
-    .profit-preview-row.net {
-      margin-top: 6px;
-      padding-top: 8px;
-      border-top: 1px dashed #bbf7d0;
-      font-size: 15px;
-      font-weight: 700;
-      color: var(--dark);
-    }
-
-    .profit-preview-row.net .value.profit {
-      color: var(--success);
-    }
-
-    .profit-preview-row.net .value.loss {
-      color: var(--danger);
-    }
-
-    .profit-preview-note {
-      margin-top: 6px;
-      font-size: 11px;
-      color: var(--gray-500);
-      line-height: 1.5;
-    }
-
-    .profit-preview-note[hidden] {
-      display: none;
+    @media (max-width: 600px) {
+      .customer-profit-badge {
+        width: 100%;
+        margin-left: 0;
+        justify-content: center;
+        font-size: 11px;
+      }
     }
 
     .total-box {
@@ -3011,9 +2992,13 @@
           <!-- Left: New Invoice -->
           <div>
             <div class="card">
-              <div class="card-header">
+              <div class="card-header bill-card-header">
                 <div class="icon-box">🛒</div>
                 <h2>নতুন বিল তৈরি করুন</h2>
+                <div class="customer-profit-badge" id="customerProfitBadge" hidden aria-live="polite">
+                  <span class="label">এই কাস্টমার থেকে মোট প্রফিট :</span>
+                  <span class="value" id="customerProfitValue">৳০</span>
+                </div>
               </div>
 
               <!-- Invoice Number -->
@@ -3084,35 +3069,6 @@
                   <span>ডিসকাউন্ট:</span>
                   <span id="discountDisplay">-৳০</span>
                 </div>
-              </div>
-
-              <!-- Live profit preview -->
-              <div class="profit-preview" id="profitPreview">
-                <div class="profit-preview-head">
-                  <span>📈 লাইভ লাভের হিসাব</span>
-                  <span class="profit-preview-badge" id="profitMarginBadge">লাভ ৳০</span>
-                </div>
-                <div class="profit-preview-row">
-                  <span>বিক্রয় (সাবটোটাল)</span>
-                  <span id="profitSubtotal">৳০</span>
-                </div>
-                <div class="profit-preview-row">
-                  <span>মোট ক্রয়মূল্য</span>
-                  <span id="profitCost">৳০</span>
-                </div>
-                <div class="profit-preview-row">
-                  <span>ডিসকাউন্ট</span>
-                  <span id="profitDiscount">-৳০</span>
-                </div>
-                <div class="profit-preview-row">
-                  <span>ডিসকাউন্টের আগে লাভ</span>
-                  <span id="profitGross">৳০</span>
-                </div>
-                <div class="profit-preview-row net">
-                  <span>ডিসকাউন্টের পর লাভ</span>
-                  <span class="value profit" id="profitNet" aria-live="polite">৳০</span>
-                </div>
-                <div class="profit-preview-note" id="profitNote" hidden></div>
               </div>
 
               <div class="total-box">

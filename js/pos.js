@@ -252,7 +252,6 @@ function calculateTotal() {
   document.getElementById('subtotalDisplay').textContent = formatMoney(subtotal);
   document.getElementById('discountDisplay').textContent = '-' + formatMoney(discount);
   document.getElementById('grandTotal').textContent = formatMoney(total);
-  updateLiveProfitPreview({ subtotal, discount, total });
 
   return { subtotal, discount, total };
 }
@@ -414,6 +413,7 @@ function applyCustomerSuggestion(item) {
   if (nameInput) nameInput.value = item.name || '';
   if (phoneInput) phoneInput.value = item.phone || '';
   hideCustomerSuggestions();
+  updateCustomerProfitBadge();
 }
 
 function showCustomerSuggestions(input) {
@@ -501,7 +501,10 @@ function initCustomerSuggestions() {
   [nameInput, phoneInput].forEach(input => {
     input.setAttribute('autocomplete', 'off');
     input.addEventListener('focus', () => showCustomerSuggestions(input));
-    input.addEventListener('input', () => showCustomerSuggestions(input));
+    input.addEventListener('input', () => {
+      showCustomerSuggestions(input);
+      updateCustomerProfitBadge();
+    });
     input.addEventListener('keydown', handleCustomerSuggestionKeydown);
     input.addEventListener('blur', () => {
       setTimeout(() => {
@@ -517,82 +520,58 @@ function initCustomerSuggestions() {
     const host = event.target && event.target.closest ? event.target.closest('.customer-autocomplete') : null;
     if (!host) hideCustomerSuggestions();
   });
+
+  updateCustomerProfitBadge();
 }
 
-/* ───────── নতুন বিলের লাইভ লাভ প্রিভিউ ───────── */
+/* ───────── হেডারে কাস্টমারের আগের বিক্রয়ের মোট প্রফিট ───────── */
 
-function collectBillCostPreview() {
-  const costPrices = settings.costPrices || {};
-  const items = getItems();
-  let costTotal = 0;
-  const missingCosts = new Set();
+function customerHistoryProfit(name, phone) {
+  const nameKey = String(name === undefined || name === null ? '' : name).trim().toLowerCase();
+  const phoneKey = normalizeCustomerPhone(phone);
+  if (!nameKey && !phoneKey) return { total: 0, bills: 0 };
 
-  items.forEach(item => {
-    const configured = Object.prototype.hasOwnProperty.call(costPrices, item.name);
-    const rowCost = Math.max(0, safeNum(item.costPrice));
-    if (!configured && rowCost <= 0) missingCosts.add(item.name);
-    const unitCost = rowCost > 0 ? rowCost : (configured ? Math.max(0, safeNum(costPrices[item.name])) : 0);
-    costTotal += unitCost * Math.max(0, safeNum(item.qty));
+  let total = 0;
+  let bills = 0;
+  (Array.isArray(invoices) ? invoices : []).forEach(invoice => {
+    if (!invoice) return;
+    const invoiceName = String(invoice.customer === undefined || invoice.customer === null ? '' : invoice.customer)
+      .trim().toLowerCase();
+    const invoicePhone = normalizeCustomerPhone(invoice.phone);
+    // ফোন থাকলে ফোনই কাস্টমারের পরিচয় (একই ফোনের সব নাম একসাথে); ফোন না থাকলে নাম মেলানো হয়
+    const matchesByPhone = Boolean(phoneKey && invoicePhone === phoneKey);
+    const matchesByName = Boolean(nameKey && invoiceName === nameKey && (!phoneKey || !invoicePhone));
+    if (!matchesByPhone && !matchesByName) return;
+    const storedProfit = invoice.netProfit !== undefined && invoice.netProfit !== null && invoice.netProfit !== ''
+      ? Number(invoice.netProfit) : NaN;
+    total += Number.isFinite(storedProfit) ? storedProfit : safeNum(invoice.total) - safeNum(invoice.costTotal);
+    bills += 1;
   });
 
-  return {
-    costTotal: Number(costTotal.toFixed(2)),
-    itemCount: items.length,
-    missingCosts: [...missingCosts]
-  };
+  return { total: Number(total.toFixed(2)), bills };
 }
 
-function updateLiveProfitPreview(totals) {
-  if (!totals) return;
-  const card = document.getElementById('profitPreview');
-  if (!card) return;
+function updateCustomerProfitBadge() {
+  const badge = document.getElementById('customerProfitBadge');
+  const valueEl = document.getElementById('customerProfitValue');
+  if (!badge || !valueEl) return;
 
-  const cost = collectBillCostPreview();
-  const subtotal = Math.max(0, safeNum(totals.subtotal));
-  const discount = Math.max(0, safeNum(totals.discount));
-  const total = Math.max(0, safeNum(totals.total));
-  const grossProfit = Number((subtotal - cost.costTotal).toFixed(2));
-  const netProfit = Number((total - cost.costTotal).toFixed(2));
-  const margin = total > 0 ? (netProfit / total) * 100 : 0;
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  const history = customerHistoryProfit(nameInput ? nameInput.value : '', phoneInput ? phoneInput.value : '');
 
-  const setText = (id, text) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = text;
-  };
-  setText('profitSubtotal', formatMoney(subtotal));
-  setText('profitCost', formatMoney(cost.costTotal));
-  setText('profitDiscount', '-' + formatMoney(discount));
-  setText('profitGross', formatMoney(grossProfit));
-  setText('profitNet', formatMoney(netProfit));
-
-  const netValue = document.getElementById('profitNet');
-  if (netValue) {
-    netValue.classList.toggle('profit', netProfit >= 0);
-    netValue.classList.toggle('loss', netProfit < 0);
+  if (!history.bills) {
+    badge.hidden = true;
+    badge.classList.remove('loss');
+    badge.removeAttribute('title');
+    valueEl.textContent = formatMoney(0);
+    return;
   }
 
-  const badge = document.getElementById('profitMarginBadge');
-  if (badge) {
-    badge.textContent = cost.itemCount ? 'মার্জিন ' + toBnNum(Math.round(margin)) + '%' : 'লাভ ৳০';
-    badge.classList.toggle('loss', netProfit < 0);
-  }
-
-  const note = document.getElementById('profitNote');
-  if (note) {
-    let message;
-    if (!cost.itemCount) {
-      message = 'আইটেম যোগ করলে এখানে লাইভ লাভ দেখা যাবে।';
-    } else if (cost.missingCosts.length) {
-      const listed = cost.missingCosts.slice(0, 3).join(', ');
-      const restCount = cost.missingCosts.length - 3;
-      message = '⚠️ ক্রয়মূল্য নেই: ' + listed
-        + (restCount > 0 ? ' ও আরও ' + toBnNum(restCount) + 'টি' : '') + ' — তাই লাভটি আনুমানিক।';
-    } else {
-      message = 'ডিসকাউন্টের পরের লাভটি বর্তমান বিলের হিসাব অনুযায়ী স্বয়ংক্রিয়ভাবে আপডেট হচ্ছে।';
-    }
-    note.textContent = message;
-    note.hidden = false;
-  }
+  valueEl.textContent = formatMoney(history.total);
+  badge.classList.toggle('loss', history.total < 0);
+  badge.title = toBnNum(history.bills) + 'টি আগের বিলের হিসাব';
+  badge.hidden = false;
 }
 
 function normalizeInvoiceFinancials(invoice) {
@@ -828,6 +807,7 @@ function resetForm() {
   const cashRadio = document.querySelector('input[name="invoicePaymentType"][value="cash"]');
   if (cashRadio) cashRadio.checked = true;
   hideCustomerSuggestions();
+  updateCustomerProfitBadge();
   addItem();
   calculateTotal();
   updateCurrentInvoiceNo();
@@ -992,6 +972,7 @@ function printCurrent() {
 }
 
 function renderInvoices() {
+  updateCustomerProfitBadge();
   const list = document.getElementById('invoiceList');
   const monthFilter = document.getElementById('monthFilter').value;
   const search = document.getElementById('searchFilter').value.toLowerCase();
