@@ -22,6 +22,7 @@ document.addEventListener('DOMContentLoaded', () => {
   addItem();
   updateStats();
   renderInvoices();
+  initCustomerSuggestions();
   renderSalesMetrics();
   updateCurrentInvoiceNo();
   const now = new Date();
@@ -92,6 +93,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       settings = { ...settings, ...updatedSettings };
       refreshPresetOptions();
+      calculateTotal();
       populateExpenseCategoryOptions();
       updateStats();
       renderInvoices();

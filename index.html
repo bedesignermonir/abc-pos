@@ -1038,6 +1038,136 @@
       font-weight: 700;
     }
 
+    /* কাস্টমার ফোন-গ্রুপড অটোকমপ্লিট */
+    .form-group.customer-autocomplete {
+      position: relative;
+    }
+
+    .customer-suggest {
+      position: absolute;
+      z-index: 40;
+      top: calc(100% + 4px);
+      left: 0;
+      right: 0;
+      max-height: 240px;
+      overflow-y: auto;
+      background: white;
+      border: 2px solid var(--gray-200);
+      border-radius: 12px;
+      box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+      padding: 4px;
+    }
+
+    .customer-suggest[hidden] {
+      display: none;
+    }
+
+    .customer-suggest-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+
+    .customer-suggest-item:hover {
+      background: var(--gray-50);
+    }
+
+    .customer-suggest-item.active {
+      background: var(--gray-50);
+      outline: 2px solid var(--primary);
+      outline-offset: -2px;
+    }
+
+    .customer-suggest-name {
+      font-weight: 700;
+      color: var(--dark);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .customer-suggest-meta {
+      flex: 0 0 auto;
+      font-size: 11px;
+      color: var(--gray-500);
+    }
+
+    /* নতুন বিলের লাইভ লাভ প্রিভিউ */
+    .profit-preview {
+      background: linear-gradient(135deg, #f0fdf4, white);
+      border: 2px solid #bbf7d0;
+      border-radius: 14px;
+      padding: 12px 15px;
+      margin-bottom: 15px;
+    }
+
+    .profit-preview-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--gray-700);
+      margin-bottom: 8px;
+    }
+
+    .profit-preview-badge {
+      background: #dcfce7;
+      color: #15803d;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .profit-preview-badge.loss {
+      background: #fee2e2;
+      color: #b91c1c;
+    }
+
+    .profit-preview-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+      color: var(--gray-500);
+      padding: 3px 0;
+    }
+
+    .profit-preview-row.net {
+      margin-top: 6px;
+      padding-top: 8px;
+      border-top: 1px dashed #bbf7d0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--dark);
+    }
+
+    .profit-preview-row.net .value.profit {
+      color: var(--success);
+    }
+
+    .profit-preview-row.net .value.loss {
+      color: var(--danger);
+    }
+
+    .profit-preview-note {
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--gray-500);
+      line-height: 1.5;
+    }
+
+    .profit-preview-note[hidden] {
+      display: none;
+    }
+
     .total-box {
       background: linear-gradient(135deg, var(--dark), var(--dark-2));
       color: white;
@@ -2896,13 +3026,21 @@
               </div>
 
               <div class="form-row">
-                <div class="form-group" style="margin:0;">
-                  <label>👤 কাস্টমারের নাম</label>
-                  <input type="text" id="customerName" value="ABC Computer (Walk-in)" placeholder="যেমনঃ রহিম সাহেব">
+                <div class="form-group customer-autocomplete" style="margin:0;">
+                  <label for="customerName">👤 কাস্টমারের নাম</label>
+                  <input type="text" id="customerName" value="ABC Computer (Walk-in)" placeholder="যেমনঃ রহিম সাহেব"
+                    autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                    aria-controls="customerNameList" aria-haspopup="listbox">
+                  <div class="customer-suggest" id="customerNameList" role="listbox" aria-label="আগের কাস্টমারের নাম"
+                    hidden></div>
                 </div>
-                <div class="form-group" style="margin:0;">
-                  <label>📱 ফোন (WhatsApp)</label>
-                  <input type="text" id="customerPhone" value="01877987587" placeholder="০১৭XXXXXXXX">
+                <div class="form-group customer-autocomplete" style="margin:0;">
+                  <label for="customerPhone">📱 ফোন (WhatsApp)</label>
+                  <input type="text" id="customerPhone" value="01877987587" placeholder="০১৭XXXXXXXX"
+                    autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                    aria-controls="customerPhoneList" aria-haspopup="listbox">
+                  <div class="customer-suggest" id="customerPhoneList" role="listbox" aria-label="ফোন নম্বর অনুযায়ী কাস্টমার"
+                    hidden></div>
                 </div>
               </div>
 
@@ -2935,7 +3073,7 @@
                 </div>
                 <div class="discount-row">
                   <label style="margin:0;font-size:13px;font-weight:700;">🎁 ডিসকাউন্ট:</label>
-                  <input type="number" id="discountAmount" value="0" min="0" step="0.01" onchange="calculateTotal()"
+                  <input type="number" id="discountAmount" value="0" min="0" step="0.01" oninput="calculateTotal()"
                     placeholder="০">
                   <select id="discountType" onchange="calculateTotal()">
                     <option value="amount">৳ টাকা</option>
@@ -2946,6 +3084,35 @@
                   <span>ডিসকাউন্ট:</span>
                   <span id="discountDisplay">-৳০</span>
                 </div>
+              </div>
+
+              <!-- Live profit preview -->
+              <div class="profit-preview" id="profitPreview">
+                <div class="profit-preview-head">
+                  <span>📈 লাইভ লাভের হিসাব</span>
+                  <span class="profit-preview-badge" id="profitMarginBadge">লাভ ৳০</span>
+                </div>
+                <div class="profit-preview-row">
+                  <span>বিক্রয় (সাবটোটাল)</span>
+                  <span id="profitSubtotal">৳০</span>
+                </div>
+                <div class="profit-preview-row">
+                  <span>মোট ক্রয়মূল্য</span>
+                  <span id="profitCost">৳০</span>
+                </div>
+                <div class="profit-preview-row">
+                  <span>ডিসকাউন্ট</span>
+                  <span id="profitDiscount">-৳০</span>
+                </div>
+                <div class="profit-preview-row">
+                  <span>ডিসকাউন্টের আগে লাভ</span>
+                  <span id="profitGross">৳০</span>
+                </div>
+                <div class="profit-preview-row net">
+                  <span>ডিসকাউন্টের পর লাভ</span>
+                  <span class="value profit" id="profitNet" aria-live="polite">৳০</span>
+                </div>
+                <div class="profit-preview-note" id="profitNote" hidden></div>
               </div>
 
               <div class="total-box">

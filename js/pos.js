@@ -7,6 +7,13 @@ let currentLogoDataUrl = null;
 
 let editingInvoiceId = null;
 
+/* ফোন নম্বর দিয়ে গ্রুপ করা কাস্টমার ডিরেক্টরি (অটোকমপ্লিটের জন্য) */
+let customerDirectory = [];
+
+const customerSuggestState = { activeInput: null, items: [], activeIndex: -1 };
+
+let customerSuggestInitialized = false;
+
 function getBusinessInfo() {
   return {
     name: (settings.businessName && settings.businessName.trim()) ? settings.businessName.trim() : BUSINESS.name,
@@ -173,8 +180,8 @@ function addItem(name = '', qty = 1, price, costPrice) {
   <div class="item-cost-display">ক্রয়: ${formatMoney(initialCost)} / ইউনিট</div>
   <input type="hidden" class="itemCostPrice" value="${initialCost}">
 </div>
-<input type="number" class="itemQty" value="${qty}" min="1" onchange="calculateRowTotal(this.closest('.item-row')); calculateTotal()" placeholder="পরিমাণ">
-<input type="number" class="itemPrice" value="${initialPrice}" min="0" step="0.01" onchange="calculateRowTotal(this.closest('.item-row')); calculateTotal()" placeholder="বিক্রয়মূল্য">
+<input type="number" class="itemQty" value="${qty}" min="1" oninput="calculateRowTotal(this.closest('.item-row')); calculateTotal()" placeholder="পরিমাণ">
+<input type="number" class="itemPrice" value="${initialPrice}" min="0" step="0.01" oninput="calculateRowTotal(this.closest('.item-row')); calculateTotal()" placeholder="বিক্রয়মূল্য">
 <div class="item-total-display">৳০</div>
 <button class="remove-btn" onclick="this.parentElement.remove(); calculateTotal()">×</button>
   `;
@@ -245,6 +252,7 @@ function calculateTotal() {
   document.getElementById('subtotalDisplay').textContent = formatMoney(subtotal);
   document.getElementById('discountDisplay').textContent = '-' + formatMoney(discount);
   document.getElementById('grandTotal').textContent = formatMoney(total);
+  updateLiveProfitPreview({ subtotal, discount, total });
 
   return { subtotal, discount, total };
 }
@@ -268,6 +276,323 @@ function getItems() {
     }
   });
   return items;
+}
+
+/* ───────── কাস্টমার ডিরেক্টরি: একই ফোনের সব নাম একসাথে রাখা হয় ───────── */
+
+function normalizeCustomerPhone(value) {
+  if (value === undefined || value === null) return '';
+  const ascii = String(value).replace(/[০-৯]/g, ch => String('০১২৩৪৫৬৭৮৯'.indexOf(ch)));
+  let digits = ascii.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('880')) digits = '0' + digits.slice(3);
+  else if (digits.length === 10 && digits.startsWith('1')) digits = '0' + digits;
+  return digits;
+}
+
+function buildCustomerDirectory() {
+  const index = new Map();
+
+  const addEntry = (rawName, rawPhone) => {
+    const name = String(rawName === undefined || rawName === null ? '' : rawName).trim();
+    const phone = String(rawPhone === undefined || rawPhone === null ? '' : rawPhone).trim();
+    const key = normalizeCustomerPhone(phone);
+    if (!key) return;
+    let group = index.get(key);
+    if (!group) {
+      group = { key, phone, names: new Map(), entries: 0 };
+      index.set(key, group);
+    }
+    group.entries += 1;
+    if (!group.phone && phone) group.phone = phone;
+    if (name) group.names.set(name, (group.names.get(name) || 0) + 1);
+  };
+
+  if (Array.isArray(invoices)) invoices.forEach(inv => addEntry(inv && inv.customer, inv && inv.phone));
+  if (Array.isArray(creditors)) creditors.forEach(c => addEntry(c && c.name, c && c.phone));
+  if (Array.isArray(partnerSales)) partnerSales.forEach(s => addEntry(s && s.customer, s && s.phone));
+
+  customerDirectory = [...index.values()].map(group => ({
+    key: group.key,
+    phone: group.phone || group.key,
+    entries: group.entries,
+    names: [...group.names.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+  }));
+
+  return customerDirectory;
+}
+
+function collectCustomerSuggestions(entries, query, isPhoneField) {
+  const text = String(query === undefined || query === null ? '' : query).trim().toLowerCase();
+  const phoneQuery = normalizeCustomerPhone(query);
+  const results = [];
+
+  entries.forEach(group => {
+    const phoneHit = phoneQuery
+      ? (group.key === phoneQuery ? 3 : group.key.startsWith(phoneQuery) ? 2 : group.key.includes(phoneQuery) ? 1 : 0)
+      : 0;
+    group.names.forEach(entry => {
+      let score = 0;
+      if (isPhoneField) {
+        score = phoneHit;
+      } else if (!text && !phoneQuery) {
+        score = 1;
+      } else {
+        const nameText = entry.name.toLowerCase();
+        if (text && nameText.startsWith(text)) score = 4;
+        else if (text && nameText.includes(text)) score = 3;
+        else if (phoneHit) score = phoneHit;
+      }
+      if (!score) return;
+      results.push({
+        name: entry.name,
+        phone: group.phone,
+        count: entry.count,
+        entries: group.entries,
+        score
+      });
+    });
+  });
+
+  results.sort((a, b) => b.score - a.score || b.count - a.count || b.entries - a.entries
+    || a.name.localeCompare(b.name));
+
+  const seen = new Set();
+  return results.filter(item => {
+    const key = item.name + '\u0000' + item.phone;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 8);
+}
+
+function customerSuggestListFor(input) {
+  if (!input) return null;
+  return document.getElementById(input.id === 'customerPhone' ? 'customerPhoneList' : 'customerNameList');
+}
+
+function hideCustomerSuggestions() {
+  [['customerName', 'customerNameList'], ['customerPhone', 'customerPhoneList']].forEach(([inputId, listId]) => {
+    const list = document.getElementById(listId);
+    const input = document.getElementById(inputId);
+    if (list) {
+      list.hidden = true;
+      list.replaceChildren();
+    }
+    if (input) {
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
+    }
+  });
+  customerSuggestState.activeInput = null;
+  customerSuggestState.items = [];
+  customerSuggestState.activeIndex = -1;
+}
+
+function highlightCustomerSuggestion(list, index) {
+  const options = list ? [...list.querySelectorAll('.customer-suggest-item')] : [];
+  if (!options.length) return;
+  const next = Math.max(0, Math.min(options.length - 1, index));
+  options.forEach((option, i) => {
+    const active = i === next;
+    option.classList.toggle('active', active);
+    option.setAttribute('aria-selected', active ? 'true' : 'false');
+    if (active && customerSuggestState.activeInput) {
+      customerSuggestState.activeInput.setAttribute('aria-activedescendant', option.id);
+    }
+  });
+  customerSuggestState.activeIndex = next;
+}
+
+function applyCustomerSuggestion(item) {
+  if (!item) return;
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  if (nameInput) nameInput.value = item.name || '';
+  if (phoneInput) phoneInput.value = item.phone || '';
+  hideCustomerSuggestions();
+}
+
+function showCustomerSuggestions(input) {
+  if (!input) return;
+  const list = customerSuggestListFor(input);
+  if (!list) return;
+  buildCustomerDirectory();
+  const items = collectCustomerSuggestions(customerDirectory, input.value, input.id === 'customerPhone');
+  if (!items.length) {
+    hideCustomerSuggestions();
+    return;
+  }
+
+  hideCustomerSuggestions();
+  customerSuggestState.activeInput = input;
+  customerSuggestState.items = items;
+  customerSuggestState.activeIndex = -1;
+
+  list.innerHTML = items.map((item, index) => `
+    <div class="customer-suggest-item" role="option" id="${input.id}Suggest${index}" aria-selected="false" data-index="${index}">
+      <span class="customer-suggest-name">${escapeHtml(item.name)}</span>
+      <span class="customer-suggest-meta">📱 ${escapeHtml(item.phone)}${item.entries > 1 ? ' · ' + toBnNum(item.entries) + ' বার' : ''}</span>
+    </div>
+  `).join('');
+  list.hidden = false;
+  input.setAttribute('aria-expanded', 'true');
+}
+
+function handleCustomerSuggestionKeydown(event) {
+  const input = event.currentTarget;
+  const list = customerSuggestListFor(input);
+  const isOpen = customerSuggestState.activeInput === input && list && !list.hidden;
+
+  if (event.key === 'Escape') {
+    if (isOpen) {
+      event.preventDefault();
+      hideCustomerSuggestions();
+    }
+    return;
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    if (!isOpen) {
+      showCustomerSuggestions(input);
+      return;
+    }
+    highlightCustomerSuggestion(list, customerSuggestState.activeIndex + 1);
+    return;
+  }
+  if (event.key === 'ArrowUp') {
+    if (!isOpen) return;
+    event.preventDefault();
+    highlightCustomerSuggestion(list, Math.max(0, customerSuggestState.activeIndex - 1));
+    return;
+  }
+  if (event.key === 'Enter' && isOpen) {
+    const active = customerSuggestState.items[customerSuggestState.activeIndex];
+    if (active) {
+      event.preventDefault();
+      applyCustomerSuggestion(active);
+    }
+  }
+}
+
+function attachCustomerSuggestionList(listId) {
+  const list = document.getElementById(listId);
+  if (!list) return;
+  list.addEventListener('mousedown', event => {
+    const option = event.target && event.target.closest ? event.target.closest('.customer-suggest-item') : null;
+    if (!option) return;
+    event.preventDefault();
+    const item = customerSuggestState.items[Number(option.dataset.index)];
+    if (item) applyCustomerSuggestion(item);
+  });
+}
+
+function initCustomerSuggestions() {
+  if (customerSuggestInitialized) return;
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  if (!nameInput || !phoneInput) return;
+  customerSuggestInitialized = true;
+  buildCustomerDirectory();
+
+  [nameInput, phoneInput].forEach(input => {
+    input.setAttribute('autocomplete', 'off');
+    input.addEventListener('focus', () => showCustomerSuggestions(input));
+    input.addEventListener('input', () => showCustomerSuggestions(input));
+    input.addEventListener('keydown', handleCustomerSuggestionKeydown);
+    input.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (document.activeElement !== input) hideCustomerSuggestions();
+      }, 150);
+    });
+  });
+
+  attachCustomerSuggestionList('customerNameList');
+  attachCustomerSuggestionList('customerPhoneList');
+
+  document.addEventListener('click', event => {
+    const host = event.target && event.target.closest ? event.target.closest('.customer-autocomplete') : null;
+    if (!host) hideCustomerSuggestions();
+  });
+}
+
+/* ───────── নতুন বিলের লাইভ লাভ প্রিভিউ ───────── */
+
+function collectBillCostPreview() {
+  const costPrices = settings.costPrices || {};
+  const items = getItems();
+  let costTotal = 0;
+  const missingCosts = new Set();
+
+  items.forEach(item => {
+    const configured = Object.prototype.hasOwnProperty.call(costPrices, item.name);
+    const rowCost = Math.max(0, safeNum(item.costPrice));
+    if (!configured && rowCost <= 0) missingCosts.add(item.name);
+    const unitCost = rowCost > 0 ? rowCost : (configured ? Math.max(0, safeNum(costPrices[item.name])) : 0);
+    costTotal += unitCost * Math.max(0, safeNum(item.qty));
+  });
+
+  return {
+    costTotal: Number(costTotal.toFixed(2)),
+    itemCount: items.length,
+    missingCosts: [...missingCosts]
+  };
+}
+
+function updateLiveProfitPreview(totals) {
+  if (!totals) return;
+  const card = document.getElementById('profitPreview');
+  if (!card) return;
+
+  const cost = collectBillCostPreview();
+  const subtotal = Math.max(0, safeNum(totals.subtotal));
+  const discount = Math.max(0, safeNum(totals.discount));
+  const total = Math.max(0, safeNum(totals.total));
+  const grossProfit = Number((subtotal - cost.costTotal).toFixed(2));
+  const netProfit = Number((total - cost.costTotal).toFixed(2));
+  const margin = total > 0 ? (netProfit / total) * 100 : 0;
+
+  const setText = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  setText('profitSubtotal', formatMoney(subtotal));
+  setText('profitCost', formatMoney(cost.costTotal));
+  setText('profitDiscount', '-' + formatMoney(discount));
+  setText('profitGross', formatMoney(grossProfit));
+  setText('profitNet', formatMoney(netProfit));
+
+  const netValue = document.getElementById('profitNet');
+  if (netValue) {
+    netValue.classList.toggle('profit', netProfit >= 0);
+    netValue.classList.toggle('loss', netProfit < 0);
+  }
+
+  const badge = document.getElementById('profitMarginBadge');
+  if (badge) {
+    badge.textContent = cost.itemCount ? 'মার্জিন ' + toBnNum(Math.round(margin)) + '%' : 'লাভ ৳০';
+    badge.classList.toggle('loss', netProfit < 0);
+  }
+
+  const note = document.getElementById('profitNote');
+  if (note) {
+    let message;
+    if (!cost.itemCount) {
+      message = 'আইটেম যোগ করলে এখানে লাইভ লাভ দেখা যাবে।';
+    } else if (cost.missingCosts.length) {
+      const listed = cost.missingCosts.slice(0, 3).join(', ');
+      const restCount = cost.missingCosts.length - 3;
+      message = '⚠️ ক্রয়মূল্য নেই: ' + listed
+        + (restCount > 0 ? ' ও আরও ' + toBnNum(restCount) + 'টি' : '') + ' — তাই লাভটি আনুমানিক।';
+    } else {
+      message = 'ডিসকাউন্টের পরের লাভটি বর্তমান বিলের হিসাব অনুযায়ী স্বয়ংক্রিয়ভাবে আপডেট হচ্ছে।';
+    }
+    note.textContent = message;
+    note.hidden = false;
+  }
 }
 
 function normalizeInvoiceFinancials(invoice) {
@@ -502,6 +827,7 @@ function resetForm() {
   document.getElementById('discountType').value = 'amount';
   const cashRadio = document.querySelector('input[name="invoicePaymentType"][value="cash"]');
   if (cashRadio) cashRadio.checked = true;
+  hideCustomerSuggestions();
   addItem();
   calculateTotal();
   updateCurrentInvoiceNo();
