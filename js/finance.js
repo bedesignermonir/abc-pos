@@ -732,15 +732,34 @@ function normalizeCreditorBalance(c) {
   if (!c || typeof c !== 'object') return null;
   const taken = Math.max(0, roundMoney(c.taken));
   const paid = Math.min(taken, Math.max(0, roundMoney(c.paid)));
+  const due = Math.max(0, roundMoney(taken - paid));
+  // লেখা-পড়ার সময় বকেয়া ভুলভাবে বাড়িয়ে দেয় এমন পুরোনো ডেটা ধরা পড়ে
+  const changed = safeNum(c.taken) !== taken || safeNum(c.paid) !== paid || (c.due !== undefined && safeNum(c.due) !== due);
   c.taken = taken;
   c.paid = paid;
-  c.due = Math.max(0, roundMoney(taken - paid));
+  c.due = due;
+  if (changed) c.__needsRepair = true;
   return c;
 }
 
-function normalizeCreditorBalances() {
-  if (!Array.isArray(creditors)) return;
-  creditors.forEach(normalizeCreditorBalance);
+// পুরোনো ভুল ডেটা শুধু স্ক্রিনেই ঠিক নয় — Firebase-এও একবার ঠিক করে লিখে দেওয়া হয়
+function normalizeCreditorBalances(persist) {
+  if (!Array.isArray(creditors)) return [];
+  const repaired = [];
+  creditors.forEach(c => {
+    normalizeCreditorBalance(c);
+    if (c && c.__needsRepair) {
+      delete c.__needsRepair;
+      repaired.push(c);
+    }
+  });
+  if (repaired.length) {
+    saveCreditors();
+    if (persist !== false && typeof currentUserId !== 'undefined' && currentUserId) {
+      repaired.forEach(c => { try { backupCreditorToSheet(c); } catch (error) { } });
+    }
+  }
+  return repaired;
 }
 
 // পরিশোধ (+) বকেয়া কমায়, বাতিল/এডিট (−) বকেয়া ফিরিয়ে আনে — কখনোই বকেয়া বাড়ায় না
@@ -1030,6 +1049,9 @@ function applyExpenseEffects(rows, source, sign) {
     if (!c) return;
     // খরচ মানে পাওনাদারকে টাকা দেওয়া → paid বাড়ে, বকেয়া কমে (আগে এখানে বিয়োগ হয়ে বকেয়া বেড়ে যেত)
     applyCreditorPaymentDelta(c, byCreditor[id], direction);
+    // কোনো কারণে বকেয়া বেড়ে গেলে সাথে সাথে মূল হিসাবে ((ধারা − পরিশোধ) ফিরিয়ে আনা হয়
+    normalizeCreditorBalance(c);
+    c.updatedAt = new Date().toISOString();
     if (currentUserId) backupCreditorToSheet(c);
   });
   saveCreditors();

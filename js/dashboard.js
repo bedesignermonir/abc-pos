@@ -18,7 +18,10 @@ function switchTab(tabName) {
   });
   if (tabName === 'partner') renderPartnerDashboard();
   if (tabName === 'admin') renderAdminManagement();
-  if (tabName === 'sales') renderSalesMetrics();
+  if (tabName === 'sales') {
+    renderSalesMetrics();
+    if (typeof applySalesView === 'function') applySalesView();
+  }
   if (tabName === 'dashboard') updateStats();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }

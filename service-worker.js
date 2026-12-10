@@ -1,4 +1,4 @@
-const CACHE_NAME = 'abc-computer-pos-v18-pwa';
+const CACHE_NAME = 'abc-computer-pos-v19-pwa';
 const ICON_VER = '?v=20261105c';
 const APP_SHELL = [
   './',
@@ -56,14 +56,16 @@ self.addEventListener('fetch', event => {
     return;
   }
 
+  // নেটওয়ার্ক-ফার্স্ট: নতুন কোড প্রকাশের সঙ্গে সঙ্গে লোড হয়, ইন্টারনেট না থাকলে ক্যাশ থেকে চলে
   event.respondWith(
-    caches.match(event.request)
-      .then(cached => cached || fetch(event.request).then(response => {
-        if (response.ok) {
+    fetch(event.request)
+      .then(response => {
+        if (response && response.ok) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
         }
         return response;
-      }))
+      })
+      .catch(() => caches.match(event.request).then(cached => cached || caches.match('./index.html')))
   );
 });

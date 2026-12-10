@@ -64,6 +64,7 @@ document.addEventListener('DOMContentLoaded', () => {
       else if (modal.id === 'invoiceModal') closeInvoiceModal();
       else if (modal.id === 'accountPasswordModal') closeAccountPasswordModal();
       else if (modal.id === 'cashReconcileModal') cancelCashReconciliation();
+      else if (modal.id === 'dueSettleModal') closeDueSettlementModal();
     });
   });
   document.addEventListener('keydown', event => {
@@ -76,6 +77,7 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (activeModal.id === 'invoiceModal') closeInvoiceModal();
     else if (activeModal.id === 'accountPasswordModal') closeAccountPasswordModal();
     else if (activeModal.id === 'cashReconcileModal') cancelCashReconciliation();
+    else if (activeModal.id === 'dueSettleModal') closeDueSettlementModal();
   });
 
   // Wire up tab navigation
