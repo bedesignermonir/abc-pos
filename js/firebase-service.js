@@ -432,6 +432,7 @@ async function attachFirestoreListeners(uid) {
 
   const unsubCreditors = getCreditorsRef(uid).onSnapshot({ includeMetadataChanges: true }, snap => {
     creditors = snap.docs.map(doc => doc.data());
+    if (typeof normalizeCreditorBalances === "function") normalizeCreditorBalances();
     saveCreditors();
     renderCreditorList();
     updateNetAssetsCard();
@@ -598,6 +599,7 @@ async function refreshFromFirebase() {
     localStorage.setItem('pos_next_inv_no', nextInvoiceNumber.toString());
 
     creditors = credSnap.docs.map(doc => doc.data());
+    if (typeof normalizeCreditorBalances === "function") normalizeCreditorBalances();
     saveCreditors();
 
     expenses = expSnap.docs.map(doc => doc.data());

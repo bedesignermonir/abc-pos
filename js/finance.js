@@ -726,6 +726,60 @@ function resolveCreditor(name) {
   return creditors.find(c => String(c.name || '').trim().toLowerCase() === target) || null;
 }
 
+// পাওনাদার ব্যালেন্সের একমাত্র সত্য: বকেয়া = ধারা (taken) − পরিশোধ (paid)
+// paid কখনো ঋণাত্মক বা ধারার চেয়ে বেশি হয় না, যাতে লেখা-পড়ার সময় বকেয়া ভুলভাবে না বাড়ে
+function normalizeCreditorBalance(c) {
+  if (!c || typeof c !== 'object') return null;
+  const taken = Math.max(0, roundMoney(c.taken));
+  const paid = Math.min(taken, Math.max(0, roundMoney(c.paid)));
+  c.taken = taken;
+  c.paid = paid;
+  c.due = Math.max(0, roundMoney(taken - paid));
+  return c;
+}
+
+function normalizeCreditorBalances() {
+  if (!Array.isArray(creditors)) return;
+  creditors.forEach(normalizeCreditorBalance);
+}
+
+// পরিশোধ (+) বকেয়া কমায়, বাতিল/এডিট (−) বকেয়া ফিরিয়ে আনে — কখনোই বকেয়া বাড়ায় না
+function applyCreditorPaymentDelta(creditor, amount, sign) {
+  if (!creditor) return 0;
+  normalizeCreditorBalance(creditor);
+  const requested = Math.max(0, roundMoney(amount));
+  if (!requested) return 0;
+  const due = Math.max(0, roundMoney(creditor.taken - creditor.paid));
+  if (safeNum(sign) >= 0) {
+    const applied = Math.min(requested, due);
+    if (!applied) return 0;
+    creditor.paid = roundMoney(creditor.paid + applied);
+    creditor.due = Math.max(0, roundMoney(creditor.taken - creditor.paid));
+    return applied;
+  }
+  const reversed = Math.min(requested, safeNum(creditor.paid));
+  if (!reversed) return 0;
+  creditor.paid = Math.max(0, roundMoney(creditor.paid - reversed));
+  creditor.due = Math.max(0, roundMoney(creditor.taken - creditor.paid));
+  return -reversed;
+}
+
+function findOverpaidCreditorRow(rows) {
+  const totals = {};
+  (Array.isArray(rows) ? rows : []).forEach(r => {
+    const c = resolveCreditor(r.category);
+    if (!c) return;
+    totals[c.id] = (totals[c.id] || 0) + safeNum(r.amount);
+  });
+  for (const id of Object.keys(totals)) {
+    const c = creditors.find(x => safeNum(x.id) === safeNum(id));
+    if (!c) continue;
+    const due = Math.max(0, roundMoney(safeNum(c.taken) - safeNum(c.paid)));
+    if (totals[id] - due > 0.001) return { name: c.name, due: due, amount: totals[id] };
+  }
+  return null;
+}
+
 function renderCreditorList() {
   const wrap = document.getElementById('creditorList');
   if (!wrap) return;
@@ -733,6 +787,8 @@ function renderCreditorList() {
     wrap.innerHTML = '<div style="color:var(--gray-500);font-size:13px;padding:6px 2px;">এখনো কোনো পাওনাদার নেই। উপরের ফর্মে যোগ করুন।</div>';
     return;
   }
+  // পুরোনো ভুল ডেটা (ঋণাত্মক paid / বকেয়ার চেয়ে বেশি paid) দেখানোর আগেই ঠিক হয়ে যায়
+  normalizeCreditorBalances();
   wrap.innerHTML = creditors.map(c => {
     const taken = safeNum(c.taken), paid = safeNum(c.paid), due = Math.max(0, taken - paid);
     return `
@@ -782,20 +838,54 @@ function addCreditor() {
 function payCreditorPrompt(id) {
   const c = creditors.find(x => safeNum(x.id) === safeNum(id));
   if (!c) return showToast('পাওনাদার খুঁজে পাওয়া যায়নি', 'error');
-  const due = Math.max(0, Number((safeNum(c.taken) - safeNum(c.paid)).toFixed(2)));
+  normalizeCreditorBalance(c);
+  const due = Math.max(0, roundMoney(safeNum(c.taken) - safeNum(c.paid)));
   if (due <= 0) return showToast('"' + c.name + '" এর কোনো বকেয়া নেই');
   const input = prompt('"' + c.name + '" কে কত টাকা পরিশোধ করবেন?\n(বর্তমান বকেয়া: ' + formatMoney(due) + ')', due.toFixed(2));
   if (input === null) return;
-  const amount = Number(safeNum(input).toFixed(2));
+  const amount = Math.max(0, roundMoney(input));
   if (amount <= 0) return showToast('সঠিক পরিমাণ দিন', 'error');
   if (amount - due > 0.001) return showToast('পরিশোধের পরিমাণ বর্তমান বকেয়ার চেয়ে বেশি হতে পারবে না।', 'error');
-  c.paid = Number((safeNum(c.paid) + amount).toFixed(2));
-  c.due = Math.max(0, Number((safeNum(c.taken) - c.paid).toFixed(2)));
-  saveCreditors();
-  backupCreditorToSheet(c);
-  renderCreditorList();
-  renderFinanceSummary();
-  showToast('✓ "' + c.name + '" — ' + formatMoney(amount) + ' পরিশোধ হিসাব হয়েছে (নতুন বকেয়া ' + formatMoney(c.due) + ')');
+  // পরিশোধ মানে ক্যাশ থেকে টাকা বের হওয়া — তাই রেজিস্টার ব্যালেন্সও একই সঙ্গে কমে
+  const source = 'cash';
+  const available = getRegisterBalanceValue(source);
+  if (available + 0.001 < amount) {
+    return showToast('⚠️ "' + srcLabelOf(source) + '" এ মাত্র ' + formatMoney(available) + ' আছে — ' + formatMoney(amount) + ' কাটা যাবে না। রেজিস্টারে ক্যাশ সেভ করুন, অথবা খরচ পেজ থেকে ডিজিটাল মাধ্যম বেছে পরিশোধ করুন।', 'error');
+  }
+  const applied = Math.min(amount, due);
+  try {
+    const delta = applyCreditorPaymentDelta(c, applied, 1);
+    if (delta <= 0) return showToast('পরিশোধ রেকর্ড করা যায়নি', 'error');
+    saveCreditors();
+    backupCreditorToSheet(c);
+    // খরচ তালিকা ও ক্যাশ ইতিহাসে একবারই রেকর্ড হয়; applyExpenseEffects আর আলাদা করে ডাকা হয় না
+    const expense = {
+      id: Date.now(),
+      category: String(c.name || 'পাওনাদার পরিশোধ'),
+      items: [{ category: String(c.name || 'পাওনাদার পরিশোধ'), qty: 1, unitCost: delta, amount: delta, desc: 'পাওনাদার পরিশোধ' }],
+      amount: delta,
+      source: source,
+      sourceLabel: srcLabelOf(source),
+      desc: 'পাওনাদার পরিশোধ',
+      creditorPayment: true,
+      creditorId: c.id,
+      date: new Date().toISOString()
+    };
+    expenses.unshift(expense);
+    saveExpenses();
+    backupExpenseToSheet(expense);
+    setSourceBalanceDelta(source, -delta);
+    renderExpenseList();
+    renderCreditorList();
+    populateExpenseCategoryOptions();
+    renderFinanceSummary();
+    persistCashRegisterSnapshot('creditor_payment');
+    showToast('✓ "' + c.name + '" — ' + formatMoney(delta) + ' পরিশোধ হয়েছে · নতুন বকেয়া ' + formatMoney(c.due)
+      + ' · ' + srcLabelOf(source) + ' থেকে ' + formatMoney(delta) + ' কমেছে');
+  } catch (error) {
+    console.error('পাওনাদার পরিশোধ ত্রুটি:', error);
+    showToast('পরিশোধ রেকর্ড করা যায়নি: ' + (error.message || error), 'error');
+  }
 }
 
 function deleteCreditor(id) {
@@ -926,8 +1016,9 @@ function setSourceBalanceDelta(sourceKey, delta) {
 }
 
 function applyExpenseEffects(rows, source, sign) {
+  const direction = safeNum(sign) >= 0 ? 1 : -1;
   const totalAmount = rows.reduce((sum, r) => sum + safeNum(r.amount), 0);
-  setSourceBalanceDelta(source, -sign * totalAmount);
+  setSourceBalanceDelta(source, -direction * totalAmount);
   const byCreditor = {};
   rows.forEach(r => {
     const c = resolveCreditor(r.category);
@@ -937,9 +1028,12 @@ function applyExpenseEffects(rows, source, sign) {
   Object.keys(byCreditor).forEach(id => {
     const c = creditors.find(x => safeNum(x.id) === safeNum(id));
     if (!c) return;
-    c.paid = Math.max(0, safeNum(c.paid) - sign * byCreditor[id]);
+    // খরচ মানে পাওনাদারকে টাকা দেওয়া → paid বাড়ে, বকেয়া কমে (আগে এখানে বিয়োগ হয়ে বকেয়া বেড়ে যেত)
+    applyCreditorPaymentDelta(c, byCreditor[id], direction);
+    if (currentUserId) backupCreditorToSheet(c);
   });
   saveCreditors();
+  renderCreditorList();
 }
 
 function saveExpenseForm() {
@@ -954,10 +1048,16 @@ function saveExpenseForm() {
       const e = expenses.find(x => safeNum(x.id) === safeNum(editingExpenseId));
       if (!e) { resetExpenseForm(); return showToast('মূল খরচের রেকর্ড পাওয়া যায়নি', 'error'); }
       const oldSource = e.source || 'cash';
-      applyExpenseEffects(e.items && e.items.length ? e.items : [{ category: e.category, amount: safeNum(e.amount) }], oldSource, -1);
+      const oldRows = e.items && e.items.length ? e.items : [{ category: e.category, amount: safeNum(e.amount) }];
+      applyExpenseEffects(oldRows, oldSource, -1);
+      const overDue = findOverpaidCreditorRow(rows);
+      if (overDue) {
+        applyExpenseEffects(oldRows, oldSource, 1);
+        return showToast('⚠️ "' + overDue.name + '" এর বকেয়া মাত্র ' + formatMoney(overDue.due) + ' — ' + formatMoney(overDue.amount) + ' পরিশোধ করা যাবে না।', 'error');
+      }
       const available = getRegisterBalanceValue(source);
       if (available < totalAmount) {
-        applyExpenseEffects(e.items && e.items.length ? e.items : [{ category: e.category, amount: safeNum(e.amount) }], oldSource, 1);
+        applyExpenseEffects(oldRows, oldSource, 1);
         return showToast('⚠️ "' + srcLabelOf(source) + '" এ মাত্র ' + formatMoney(available) + ' আছে — ' + formatMoney(totalAmount) + ' কাটা যাবে না।', 'error');
       }
       applyExpenseEffects(rows, source, 1);
@@ -979,6 +1079,10 @@ function saveExpenseForm() {
       return;
     }
 
+    const overDue = findOverpaidCreditorRow(rows);
+    if (overDue) {
+      return showToast('⚠️ "' + overDue.name + '" এর বকেয়া মাত্র ' + formatMoney(overDue.due) + ' — ' + formatMoney(overDue.amount) + ' পরিশোধ করা যাবে না।', 'error');
+    }
     const available = getRegisterBalanceValue(source);
     if (available < totalAmount) {
       return showToast('⚠️ "' + srcLabelOf(source) + '" এ মাত্র ' + formatMoney(available) + ' আছে — ' + formatMoney(totalAmount) + ' কাটা যাবে না। প্রথমে রেজিস্টারে ব্যালেন্স লিখে 💾 সেভ করুন।', 'error');
