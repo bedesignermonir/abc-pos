@@ -378,6 +378,170 @@
       color: #b91c1c;
     }
 
+    /* কাস্টমার তালিকা */
+    .customer-item {
+      background: #fff;
+      padding: 14px;
+      border-radius: 12px;
+      margin-bottom: 10px;
+      border: 1px solid var(--gray-200);
+      border-left: 4px solid var(--primary);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+      cursor: pointer;
+    }
+
+    .customer-item.has-due {
+      border-left-color: #dc2626;
+    }
+
+    .customer-item:hover {
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+    }
+
+    .customer-item-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .customer-paid-tag {
+      font-size: 12px;
+      font-weight: 800;
+      color: #16a34a;
+      white-space: nowrap;
+    }
+
+    .customer-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .customer-summary-cell {
+      background: var(--gray-50, #f8fafc);
+      border: 1px solid var(--gray-200);
+      border-radius: 10px;
+      padding: 9px 10px;
+    }
+
+    .customer-summary-cell .label {
+      font-size: 11px;
+      color: var(--gray-500);
+      font-weight: 700;
+    }
+
+    .customer-summary-cell .value {
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--dark);
+      margin-top: 2px;
+    }
+
+    .customer-history-item {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: #fff;
+      border: 1px solid var(--gray-200);
+      border-left: 4px solid #16a34a;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    .customer-history-item.due {
+      border-left-color: #dc2626;
+      background: #fef2f2;
+    }
+
+    .customer-history-top {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--dark);
+    }
+
+    .customer-history-meta {
+      font-size: 11px;
+      color: var(--gray-500);
+      margin-top: 3px;
+      line-height: 1.5;
+    }
+
+    .customer-history-tag {
+      font-size: 11px;
+      font-weight: 800;
+      color: #16a34a;
+      white-space: nowrap;
+    }
+
+    .customer-history-tag.due {
+      color: #dc2626;
+    }
+
+    .due-alert-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 9px 13px;
+      border: 1.5px solid #fca5a5;
+      border-radius: 10px;
+      background: #fef2f2;
+      color: #b91c1c;
+      font-size: 12px;
+      font-weight: 800;
+      font-family: inherit;
+      cursor: pointer;
+      animation: duePulse 1.8s ease-in-out infinite;
+    }
+
+    .due-alert-badge[hidden] {
+      display: none;
+    }
+
+    @keyframes duePulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.28); }
+      50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); }
+    }
+
+    .merged-due-banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: #fffbeb;
+      border: 1.5px solid #fcd34d;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 800;
+      color: #92400e;
+    }
+
+    .merged-due-banner[hidden] {
+      display: none;
+    }
+
+    .merged-due-banner button {
+      padding: 6px 10px;
+      border: none;
+      border-radius: 8px;
+      background: #dc2626;
+      color: #fff;
+      font-size: 11px;
+      font-weight: 800;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
     #partnerSaleForm.role-form {
       display: block;
     }
@@ -3049,6 +3213,8 @@
             onclick="switchSalesView('sales')">🧾 বিক্রয় ও ইনভয়েস</button>
           <button type="button" class="svs-btn" data-sales-view="due"
             onclick="switchSalesView('due')">📒 বাকির তালিকা</button>
+          <button type="button" class="svs-btn" data-sales-view="customers"
+            onclick="switchSalesView('customers')">👥 কাস্টমার তালিকা</button>
         </div>
         <div class="date-selector-bar">
           <label for="salesMetricsDate">
@@ -3157,6 +3323,8 @@
                   নগদ (Cash)</label>
                 <label class="payment-type-option"><input type="radio" name="invoicePaymentType" value="due"> বাকি
                   (Due)</label>
+                <button type="button" class="due-alert-badge" id="customerDueAlert" hidden aria-live="polite"
+                  onclick="openCustomerDuePopup()" title="এই কাস্টমারের আগের বাকির বিবরণ দেখুন">বাকি আছে: ৳০</button>
               </div>
 
               <label style="font-weight:700;color:var(--gray-700);font-size:13px;margin:10px 0 8px;display:block;">📦
@@ -3197,6 +3365,11 @@
               <div class="total-box">
                 <div class="label">💰 সর্বমোট</div>
                 <div class="amount" id="grandTotal">৳০</div>
+              </div>
+
+              <div class="merged-due-banner" id="mergedDueBanner" hidden>
+                <span id="mergedDueText"></span>
+                <button type="button" onclick="clearMergedDue()">বাদ দিন</button>
               </div>
 
               <div class="action-btns-3">
@@ -3242,6 +3415,23 @@
           </div>
           <div id="dueList">
             <div class="empty">কোনো বাকি নেই</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- কাস্টমার তালিকা (Customer Directory) -->
+      <section class="tab-panel" id="salesCustomersView" data-tab-panel="sales" hidden>
+        <div class="card">
+          <div class="card-header">
+            <div class="icon-box">👥</div>
+            <h2>কাস্টমার তালিকা</h2>
+          </div>
+          <div class="due-summary-row" style="background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8;">
+            <span>মোট কাস্টমার: <strong id="customerListCount">০ জন</strong></span>
+            <span>মোট বাকি: <strong id="customerListDue">৳০</strong></span>
+          </div>
+          <div id="customerList">
+            <div class="empty">কোনো কাস্টমার নেই</div>
           </div>
         </div>
       </section>
@@ -3684,6 +3874,32 @@
     </div>
   </div>
 
+  <div class="modal" id="customerDetailModal" role="dialog" aria-modal="true" aria-labelledby="customerDetailTitle">
+    <div class="modal-content" style="max-width:560px;">
+      <button type="button" class="modal-close-button" onclick="closeCustomerDetail()" aria-label="বন্ধ করুন"
+        title="বন্ধ করুন">×</button>
+      <h2 id="customerDetailTitle">👤 কাস্টমার বিবরণ</h2>
+      <div id="customerDetailBody"></div>
+      <div class="action-btns-3" style="margin-top:12px;">
+        <button type="button" class="btn btn-reset" onclick="closeCustomerDetail()">বন্ধ</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="customerDueModal" role="dialog" aria-modal="true" aria-labelledby="customerDueTitle">
+    <div class="modal-content" style="max-width:520px;">
+      <button type="button" class="modal-close-button" onclick="closeCustomerDuePopup()" aria-label="বন্ধ করুন"
+        title="বন্ধ করুন">×</button>
+      <h2 id="customerDueTitle">🔴 আগের বাকির বিবরণ</h2>
+      <div id="customerDueBody"></div>
+      <div class="action-btns-3" style="margin-top:12px;">
+        <button type="button" class="btn btn-print" onclick="printCustomerDueSlip()">🖨️ প্রিন্ট</button>
+        <button type="button" class="btn btn-save" onclick="mergeCustomerDueIntoBill()">➕ যোগ করুন</button>
+        <button type="button" class="btn btn-reset" onclick="closeCustomerDuePopup()">বন্ধ</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal" id="dueSettleModal" role="dialog" aria-modal="true" aria-labelledby="dueSettleTitle">
     <div class="modal-content" style="max-width:460px;">
       <button type="button" class="modal-close-button" onclick="closeDueSettlementModal()" aria-label="বন্ধ করুন"
@@ -3720,14 +3936,14 @@
     </div>
   </div>
 
-    <script src="./js/utils.js?v=20261210a"></script>
-  <script src="./js/firebase-service.js?v=20261210a"></script>
-  <script src="./js/auth.js?v=20261210a"></script>
-  <script src="./js/dashboard.js?v=20261210a"></script>
-  <script src="./js/pos.js?v=20261210a"></script>
-  <script src="./js/finance.js?v=20261210a"></script>
-  <script src="./js/partner.js?v=20261210a"></script>
-  <script src="./js/app.js?v=20261210a"></script>
+    <script src="./js/utils.js?v=20261210b"></script>
+  <script src="./js/firebase-service.js?v=20261210b"></script>
+  <script src="./js/auth.js?v=20261210b"></script>
+  <script src="./js/dashboard.js?v=20261210b"></script>
+  <script src="./js/pos.js?v=20261210b"></script>
+  <script src="./js/finance.js?v=20261210b"></script>
+  <script src="./js/partner.js?v=20261210b"></script>
+  <script src="./js/app.js?v=20261210b"></script>
 </body>
 
 </html>

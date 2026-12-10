@@ -65,6 +65,8 @@ document.addEventListener('DOMContentLoaded', () => {
       else if (modal.id === 'accountPasswordModal') closeAccountPasswordModal();
       else if (modal.id === 'cashReconcileModal') cancelCashReconciliation();
       else if (modal.id === 'dueSettleModal') closeDueSettlementModal();
+      else if (modal.id === 'customerDetailModal') closeCustomerDetail();
+      else if (modal.id === 'customerDueModal') closeCustomerDuePopup();
     });
   });
   document.addEventListener('keydown', event => {
@@ -78,6 +80,8 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (activeModal.id === 'accountPasswordModal') closeAccountPasswordModal();
     else if (activeModal.id === 'cashReconcileModal') cancelCashReconciliation();
     else if (activeModal.id === 'dueSettleModal') closeDueSettlementModal();
+    else if (activeModal.id === 'customerDetailModal') closeCustomerDetail();
+    else if (activeModal.id === 'customerDueModal') closeCustomerDuePopup();
   });
 
   // Wire up tab navigation

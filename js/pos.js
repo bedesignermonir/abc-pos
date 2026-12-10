@@ -230,14 +230,16 @@ function calculateRowTotal(row) {
   return total;
 }
 
-function calculateTotal() {
+function computeBillTotals() {
   let subtotal = 0;
   document.querySelectorAll('.item-row').forEach(row => {
     subtotal += safeNum(calculateRowTotal(row));
   });
 
-  const discountAmount = Math.max(0, parseFloat(document.getElementById('discountAmount').value) || 0);
-  const discountType = document.getElementById('discountType').value;
+  const discountEl = document.getElementById('discountAmount');
+  const discountTypeEl = document.getElementById('discountType');
+  const discountAmount = Math.max(0, parseFloat(discountEl ? discountEl.value : 0) || 0);
+  const discountType = discountTypeEl ? discountTypeEl.value : 'amount';
 
   let discount = 0;
   if (discountType === 'percent') {
@@ -248,10 +250,20 @@ function calculateTotal() {
   discount = Math.min(subtotal, Math.max(0, discount));
 
   const total = Math.max(0, subtotal - discount);
+  return { subtotal, discount, total };
+}
 
-  document.getElementById('subtotalDisplay').textContent = formatMoney(subtotal);
-  document.getElementById('discountDisplay').textContent = '-' + formatMoney(discount);
-  document.getElementById('grandTotal').textContent = formatMoney(total);
+function calculateTotal() {
+  const { subtotal, discount, total } = computeBillTotals();
+
+  const subtotalEl = document.getElementById('subtotalDisplay');
+  const discountDisplayEl = document.getElementById('discountDisplay');
+  const grandEl = document.getElementById('grandTotal');
+  if (subtotalEl) subtotalEl.textContent = formatMoney(subtotal);
+  if (discountDisplayEl) discountDisplayEl.textContent = '-' + formatMoney(discount);
+  if (grandEl) grandEl.textContent = formatMoney(total);
+
+  updateMergedDueBanner(total);
 
   return { subtotal, discount, total };
 }
@@ -552,6 +564,8 @@ function customerHistoryProfit(name, phone) {
 }
 
 function updateCustomerProfitBadge() {
+  syncMergedDueWithInputs();
+  updateCustomerDueAlert();
   const badge = document.getElementById('customerProfitBadge');
   const valueEl = document.getElementById('customerProfitValue');
   if (!badge || !valueEl) return;
@@ -572,6 +586,417 @@ function updateCustomerProfitBadge() {
   badge.classList.toggle('loss', history.total < 0);
   badge.title = toBnNum(history.bills) + 'টি আগের বিলের হিসাব';
   badge.hidden = false;
+}
+
+/* ───────── কাস্টমারের বাকি, লাল অ্যালার্ট ও "যোগ করুন" ফ্লো ───────── */
+
+let currentCustomerDueInvoices = [];
+let mergedDueState = null; // { phoneKey, nameKey, total, entries: [{ id, invoiceNo, due }] }
+
+function invoicePayableTotal(inv) {
+  if (!inv) return 0;
+  return roundMoney(Math.max(0, safeNum(inv.total)) + Math.max(0, safeNum(inv.mergedDueTotal)));
+}
+
+function customerOutstandingInvoices(name, phone, excludeId) {
+  const nameKey = String(name === undefined || name === null ? '' : name).trim().toLowerCase();
+  const phoneKey = normalizeCustomerPhone(phone);
+  if (!nameKey && !phoneKey) return [];
+
+  return (Array.isArray(invoices) ? invoices : []).filter(inv => {
+    if (!inv) return false;
+    if (excludeId !== undefined && excludeId !== null && String(inv.id) === String(excludeId)) return false;
+    if (invoiceDueAmount(inv) <= 0.001) return false;
+    const invPhone = normalizeCustomerPhone(inv.phone);
+    const invName = String(inv.customer === undefined || inv.customer === null ? '' : inv.customer).trim().toLowerCase();
+    const matchesByPhone = Boolean(phoneKey && invPhone === phoneKey);
+    const matchesByName = Boolean(nameKey && invName === nameKey && (!phoneKey || !invPhone));
+    return matchesByPhone || matchesByName;
+  }).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+}
+
+function customerDueTotal(list) {
+  return roundMoney((Array.isArray(list) ? list : []).reduce((sum, inv) => sum + invoiceDueAmount(inv), 0));
+}
+
+function updateCustomerDueAlert() {
+  const badge = document.getElementById('customerDueAlert');
+  if (!badge) return;
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  currentCustomerDueInvoices = customerOutstandingInvoices(
+    nameInput ? nameInput.value : '', phoneInput ? phoneInput.value : '', editingInvoiceId);
+  const total = customerDueTotal(currentCustomerDueInvoices);
+  if (!currentCustomerDueInvoices.length || total <= 0.001) {
+    badge.hidden = true;
+    badge.textContent = '';
+    return;
+  }
+  badge.hidden = false;
+  badge.textContent = '🔴 বাকি আছে: ' + formatMoney(total);
+}
+
+function syncMergedDueWithInputs() {
+  if (!mergedDueState) return;
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  const phoneKey = normalizeCustomerPhone(phoneInput ? phoneInput.value : '');
+  const nameKey = String(nameInput ? nameInput.value : '').trim().toLowerCase();
+  const sameCustomer = mergedDueState.phoneKey
+    ? phoneKey === mergedDueState.phoneKey
+    : Boolean(mergedDueState.nameKey && nameKey === mergedDueState.nameKey);
+  if (!sameCustomer) {
+    mergedDueState = null;
+    updateMergedDueBanner();
+  }
+}
+
+function updateMergedDueBanner(totalOverride) {
+  const banner = document.getElementById('mergedDueBanner');
+  const text = document.getElementById('mergedDueText');
+  if (!banner || !text) return;
+  if (!mergedDueState || !Array.isArray(mergedDueState.entries) || !mergedDueState.entries.length) {
+    banner.hidden = true;
+    text.textContent = '';
+    return;
+  }
+  const billTotal = totalOverride === undefined || totalOverride === null
+    ? computeBillTotals().total
+    : safeNum(totalOverride);
+  text.innerHTML = `পূর্বের বাকি যোগ হয়েছে: <strong>${formatMoney(mergedDueState.total)}</strong>`
+    + ` · মোট পরিশোধযোগ্য: <strong>${formatMoney(roundMoney(billTotal + mergedDueState.total))}</strong>`;
+  banner.hidden = false;
+}
+
+function clearMergedDue() {
+  mergedDueState = null;
+  updateMergedDueBanner();
+  showToast('পূর্বের বাকি এই বিল থেকে বাদ দেওয়া হয়েছে');
+}
+
+function openCustomerDuePopup() {
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  const customerName = nameInput ? nameInput.value.trim() : '';
+  const customerPhone = phoneInput ? phoneInput.value.trim() : '';
+  buildCustomerDirectory();
+  const list = customerOutstandingInvoices(customerName, customerPhone, editingInvoiceId);
+  if (!list.length) {
+    showToast('এই কাস্টমারের কোনো বাকি নেই');
+    return;
+  }
+  currentCustomerDueInvoices = list;
+
+  const body = document.getElementById('customerDueBody');
+  if (body) {
+    const total = customerDueTotal(list);
+    body.innerHTML = `
+<div style="background:var(--gray-50,#f8fafc);padding:12px;border-radius:10px;margin-bottom:10px;">
+  <div style="font-weight:800;color:var(--dark);font-size:15px;">👤 ${escapeHtml(customerName || 'কাস্টমার')}</div>
+  ${customerPhone ? `<div class="due-meta">📱 ${escapeHtml(customerPhone)}</div>` : ''}
+  <div style="margin-top:6px;font-weight:800;color:#b91c1c;">মোট বাকি: ${formatMoney(total)}</div>
+</div>
+` + list.map(inv => {
+      const due = invoiceDueAmount(inv);
+      const itemNames = (Array.isArray(inv.items) ? inv.items : [])
+        .map(item => `${escapeHtml(item.name || '')} × ${toBnNum(safeNum(item.qty))}`).join(', ');
+      return `<div class="customer-history-item due" style="cursor:default;">
+  <div class="customer-history-top">
+    <span>${escapeHtml(inv.invoiceNo || 'N/A')}</span>
+    <span class="customer-history-tag due">বাকি ${formatMoney(due)}</span>
+  </div>
+  <div class="customer-history-meta">📅 ${formatDate(inv.date)} • ⏰ ${formatTime(inv.date)}</div>
+  ${itemNames ? `<div class="customer-history-meta">🛠️ ${itemNames}</div>` : ''}
+  <div class="customer-history-meta">মোট বিল ${formatMoney(invoicePayableTotal(inv))}${safeNum(inv.settledReceived) > 0 ? ' • জমা ' + formatMoney(inv.settledReceived) : ''}</div>
+</div>`;
+    }).join('');
+  }
+
+  const mergeBtn = document.getElementById('customerDueMergeBtn');
+  const modal = document.getElementById('customerDueModal');
+  if (modal) modal.classList.add('active');
+}
+
+function closeCustomerDuePopup() {
+  const modal = document.getElementById('customerDueModal');
+  if (modal) modal.classList.remove('active');
+}
+
+function mergeCustomerDueIntoBill() {
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  const customerName = nameInput ? nameInput.value.trim() : '';
+  const customerPhone = phoneInput ? phoneInput.value.trim() : '';
+  const list = currentCustomerDueInvoices.length
+    ? currentCustomerDueInvoices
+    : customerOutstandingInvoices(customerName, customerPhone, editingInvoiceId);
+  const entries = list
+    .map(inv => ({ id: inv.id, invoiceNo: inv.invoiceNo || '', due: invoiceDueAmount(inv) }))
+    .filter(entry => entry.due > 0.001);
+  if (!entries.length) {
+    closeCustomerDuePopup();
+    return showToast('যোগ করার মতো কোনো বাকি নেই', 'error');
+  }
+  mergedDueState = {
+    phoneKey: normalizeCustomerPhone(customerPhone),
+    nameKey: customerName.toLowerCase(),
+    total: roundMoney(entries.reduce((sum, entry) => sum + entry.due, 0)),
+    entries
+  };
+  closeCustomerDuePopup();
+  calculateTotal();
+  showToast('✓ ' + formatMoney(mergedDueState.total) + ' পূর্বের বাকি এই বিলে যোগ হয়েছে');
+}
+
+function restoreMergedDueForDeletedInvoice(removedInvoice) {
+  if (!removedInvoice || !Array.isArray(removedInvoice.mergedDueEntries)) return;
+  removedInvoice.mergedDueEntries.forEach(entry => {
+    const prev = invoices.find(inv => String(inv.id) === String(entry.id));
+    if (!prev) return;
+    if (prev.mergedIntoInvoiceNo && prev.mergedIntoInvoiceNo !== removedInvoice.invoiceNo) return;
+    const amount = roundMoney(safeNum(entry.amount));
+    if (amount <= 0.001) return;
+    prev.dueAmount = roundMoney(safeNum(prev.dueAmount) + amount);
+    prev.paymentStatus = 'due';
+    if (removedInvoice.cashBalanceApplied === true) {
+      prev.settledReceived = roundMoney(Math.max(0, safeNum(prev.settledReceived) - amount));
+    }
+    if (Array.isArray(prev.settlements)) {
+      prev.settlements = prev.settlements.filter(s => !(s && s.intoInvoiceNo === removedInvoice.invoiceNo));
+    }
+    delete prev.mergedIntoInvoiceNo;
+    prev.lastSettlementAt = new Date().toISOString();
+    if (currentUserId) saveInvoiceToFirebase(prev);
+  });
+}
+
+function settleMergedDueInvoices(newInvoice, entries, paidInCash) {
+  const now = new Date().toISOString();
+  entries.forEach((entry, index) => {
+    const prev = invoices.find(inv => String(inv.id) === String(entry.id));
+    if (!prev) return;
+    const due = invoiceDueAmount(prev);
+    if (due <= 0.001) return;
+    prev.dueAmount = 0;
+    prev.paymentStatus = 'paid';
+    prev.settlements = Array.isArray(prev.settlements) ? prev.settlements : [];
+    prev.settlements.push({
+      id: 'merge-' + Date.now() + '-' + index,
+      date: now,
+      received: paidInCash ? due : 0,
+      discount: 0,
+      applied: due,
+      source: paidInCash ? 'merged_cash' : 'merged_transfer',
+      intoInvoiceNo: newInvoice.invoiceNo
+    });
+    if (paidInCash) prev.settledReceived = roundMoney(safeNum(prev.settledReceived) + due);
+    prev.mergedIntoInvoiceNo = newInvoice.invoiceNo;
+    prev.lastSettlementAt = now;
+    if (currentUserId) saveInvoiceToFirebase(prev);
+  });
+}
+
+function generateDueSlipHTML(payload) {
+  const biz = getBusinessInfo();
+  const rows = payload.entries.map(entry => `
+<tr>
+  <td>${escapeHtml(entry.invoiceNo || 'N/A')}</td>
+  <td>${escapeHtml(entry.date || '')}</td>
+  <td>${escapeHtml(entry.items || '')}</td>
+  <td class="text-right">৳${toBnNum(safeNum(entry.total))}</td>
+  <td class="text-right">৳${toBnNum(safeNum(entry.due))}</td>
+</tr>`).join('');
+  return `
+<div class="print-header">
+  <div class="biz-name">${escapeHtml(biz.name)}</div>
+  <div class="biz-tag">${escapeHtml(biz.tagline)}</div>
+  <div class="biz-addr">${escapeHtml(biz.address)}</div>
+  <div class="biz-addr">${escapeHtml(biz.phone)}</div>
+</div>
+<div class="print-inv-no">বাকির বিবরণ</div>
+<div class="print-meta">
+  <div><span>তারিখ:</span> ${formatDate(new Date().toISOString())}</div>
+  <div><span>সময়:</span> ${formatTime(new Date().toISOString())}</div>
+</div>
+<div class="print-meta" style="margin-top:-4px;">
+  <div><span>কাস্টমার:</span> ${escapeHtml(payload.customer || '')}</div>
+  ${payload.phone ? `<div><span>ফোন:</span> ${escapeHtml(payload.phone)}</div>` : ''}
+</div>
+<table class="print-table">
+  <thead>
+    <tr><th>ইনভয়েস</th><th>তারিখ</th><th>বিবরণ</th><th class="text-right">বিল</th><th class="text-right">বাকি</th></tr>
+  </thead>
+  <tbody>${rows}</tbody>
+</table>
+<div class="print-totals">
+  <div class="final-total">মোট বাকি: ৳${toBnNum(safeNum(payload.total))}</div>
+</div>
+<div class="print-footer">
+  <div class="thanks">${em('🙏', '>>')} আমাদের সেবার জন্য ধন্যবাদ!</div>
+  <div class="print-computer-gen">এটি একটি কম্পিউটার জেনারেটেড বিবরণ</div>
+</div>`;
+}
+
+function printCustomerDueSlip() {
+  const nameInput = document.getElementById('customerName');
+  const phoneInput = document.getElementById('customerPhone');
+  const customer = nameInput ? nameInput.value.trim() : '';
+  const phone = phoneInput ? phoneInput.value.trim() : '';
+  const list = currentCustomerDueInvoices.length
+    ? currentCustomerDueInvoices
+    : customerOutstandingInvoices(customer, phone, editingInvoiceId);
+  if (!list.length) return showToast('প্রিন্ট করার মতো কোনো বাকি নেই', 'error');
+  const payload = {
+    customer,
+    phone,
+    total: customerDueTotal(list),
+    entries: list.map(inv => ({
+      invoiceNo: inv.invoiceNo || '',
+      date: formatDate(inv.date),
+      items: (Array.isArray(inv.items) ? inv.items : []).map(item => item.name).join(', '),
+      total: invoicePayableTotal(inv),
+      due: invoiceDueAmount(inv)
+    }))
+  };
+  runPrint(() => generateDueSlipHTML(payload), payload, 'printCustomerDueSlip');
+}
+
+/* ───────── কাস্টমার তালিকা (গ্রুপ করা ডিরেক্টরি) ───────── */
+
+function getCustomerGroups() {
+  const map = new Map();
+  (Array.isArray(invoices) ? invoices : []).forEach(inv => {
+    if (!inv) return;
+    const phoneKey = normalizeCustomerPhone(inv.phone);
+    const nameKey = String(inv.customer === undefined || inv.customer === null ? '' : inv.customer).trim();
+    const key = phoneKey ? 'p:' + phoneKey : (nameKey ? 'n:' + nameKey.toLowerCase() : '');
+    if (!key) return;
+    let group = map.get(key);
+    if (!group) {
+      group = { key, name: '', phone: '', lastDate: '', invoices: [], totalSales: 0, totalCost: 0, totalProfit: 0, totalDue: 0 };
+      map.set(key, group);
+    }
+    const phone = String(inv.phone === undefined || inv.phone === null ? '' : inv.phone).trim();
+    if (phone && !group.phone) group.phone = phone;
+    if (String(inv.date || '') >= String(group.lastDate || '')) {
+      group.lastDate = inv.date || '';
+      if (nameKey) group.name = nameKey;
+    } else if (nameKey && !group.name) {
+      group.name = nameKey;
+    }
+    const fin = normalizeInvoiceFinancials(inv);
+    group.invoices.push({ invoice: inv, fin });
+    group.totalSales += safeNum(fin.total);
+    group.totalCost += safeNum(fin.costTotal);
+    group.totalProfit += safeNum(fin.netProfit);
+    group.totalDue += invoiceDueAmount(inv);
+  });
+
+  return [...map.values()].map(group => ({
+    ...group,
+    totalSales: roundMoney(group.totalSales),
+    totalCost: roundMoney(group.totalCost),
+    totalProfit: roundMoney(group.totalProfit),
+    totalDue: roundMoney(group.totalDue)
+  })).sort((a, b) => b.totalDue - a.totalDue
+    || String(b.lastDate || '').localeCompare(String(a.lastDate || ''))
+    || String(a.name || '').localeCompare(String(b.name || '')));
+}
+
+function renderCustomerList() {
+  const wrap = document.getElementById('customerList');
+  if (!wrap) return;
+  const groups = getCustomerGroups();
+  const countEl = document.getElementById('customerListCount');
+  const dueEl = document.getElementById('customerListDue');
+  if (countEl) countEl.textContent = toBnNum(groups.length) + ' জন';
+  if (dueEl) dueEl.textContent = formatMoney(roundMoney(groups.reduce((sum, g) => sum + g.totalDue, 0)));
+
+  if (!groups.length) {
+    wrap.innerHTML = '<div class="empty"><div class="icon">👥</div><div>কোনো কাস্টমার নেই</div></div>';
+    return;
+  }
+
+  wrap.innerHTML = groups.map((group, index) => `
+<div class="customer-item${group.totalDue > 0.001 ? ' has-due' : ''}" onclick="openCustomerDetail(${index})">
+  <div class="customer-item-top">
+    <div>
+      <div class="due-customer">👤 ${escapeHtml(group.name || 'নামহীন কাস্টমার')}</div>
+      <div class="due-meta">${group.phone ? '📱 ' + escapeHtml(group.phone) + ' • ' : ''}${toBnNum(group.invoices.length)}টি ইনভয়েস</div>
+    </div>
+    ${group.totalDue > 0.001
+      ? `<div class="due-amount">বাকি ${formatMoney(group.totalDue)}</div>`
+      : '<div class="customer-paid-tag">✅ বাকি নেই</div>'}
+  </div>
+  <div class="due-meta">মোট বিক্রয় ${formatMoney(group.totalSales)} • মোট লাভ ${formatMoney(group.totalProfit)}</div>
+</div>`).join('');
+}
+
+let customerDetailEntries = [];
+
+function openCustomerDetail(index) {
+  const groups = getCustomerGroups();
+  const group = groups[index];
+  if (!group) return showToast('কাস্টমার পাওয়া যায়নি', 'error');
+
+  // বাকি থাকা এন্ট্রি আগে, তারপর নতুন থেকে পুরোনো
+  customerDetailEntries = group.invoices.slice().sort((a, b) => {
+    const dueA = invoiceDueAmount(a.invoice) > 0.001 ? 1 : 0;
+    const dueB = invoiceDueAmount(b.invoice) > 0.001 ? 1 : 0;
+    if (dueA !== dueB) return dueB - dueA;
+    return String(b.invoice.date || '').localeCompare(String(a.invoice.date || ''));
+  });
+
+  const body = document.getElementById('customerDetailBody');
+  if (body) {
+    const historyHtml = customerDetailEntries.map((entry, i) => {
+      const inv = entry.invoice;
+      const fin = entry.fin;
+      const due = invoiceDueAmount(inv);
+      const itemNames = (Array.isArray(inv.items) ? inv.items : [])
+        .map(item => `${escapeHtml(item.name || '')} × ${toBnNum(safeNum(item.qty))}`).join(', ');
+      return `<button type="button" class="customer-history-item${due > 0.001 ? ' due' : ''}" onclick="viewCustomerHistoryInvoice(${i})">
+  <div class="customer-history-top">
+    <span>${escapeHtml(inv.invoiceNo || 'N/A')}</span>
+    <span class="customer-history-tag${due > 0.001 ? ' due' : ''}">${due > 0.001 ? 'বাকি ' + formatMoney(due) : 'নগদ'}</span>
+  </div>
+  <div class="customer-history-meta">📅 ${formatDate(inv.date)} • ⏰ ${formatTime(inv.date)}</div>
+  ${itemNames ? `<div class="customer-history-meta">🛠️ ${itemNames}</div>` : ''}
+  <div class="customer-history-meta">বিল ${formatMoney(fin.total)} • কস্ট ${formatMoney(fin.costTotal)} • লাভ ${formatMoney(fin.netProfit)}</div>
+</button>`;
+    }).join('');
+
+    body.innerHTML = `
+<div style="background:var(--gray-50,#f8fafc);padding:12px;border-radius:10px;margin-bottom:10px;">
+  <div style="font-weight:800;color:var(--dark);font-size:16px;">👤 ${escapeHtml(group.name || 'নামহীন কাস্টমার')}</div>
+  ${group.phone ? `<div class="due-meta">📱 ${escapeHtml(group.phone)}</div>` : ''}
+  ${group.totalDue > 0.001 ? `<div style="margin-top:6px;font-weight:800;color:#b91c1c;">মোট বাকি: ${formatMoney(group.totalDue)}</div>` : ''}
+</div>
+<div class="customer-summary-grid">
+  <div class="customer-summary-cell"><div class="label">মোট সার্ভিস/ইনভয়েস</div><div class="value">${toBnNum(group.invoices.length)}টি</div></div>
+  <div class="customer-summary-cell"><div class="label">মোট বিক্রয়</div><div class="value">${formatMoney(group.totalSales)}</div></div>
+  <div class="customer-summary-cell"><div class="label">মোট কস্ট</div><div class="value">${formatMoney(group.totalCost)}</div></div>
+  <div class="customer-summary-cell"><div class="label">মোট লাভ</div><div class="value" style="color:${group.totalProfit >= 0 ? '#16a34a' : '#dc2626'};">${formatMoney(group.totalProfit)}</div></div>
+</div>
+<div style="font-size:12px;font-weight:800;color:var(--gray-700);margin:4px 0 8px;">📜 লেনদেনের ইতিহাস (বাকি আগে)</div>
+${historyHtml}`;
+  }
+
+  const modal = document.getElementById('customerDetailModal');
+  if (modal) modal.classList.add('active');
+}
+
+function closeCustomerDetail() {
+  const modal = document.getElementById('customerDetailModal');
+  if (modal) modal.classList.remove('active');
+}
+
+function viewCustomerHistoryInvoice(index) {
+  const entry = customerDetailEntries[index];
+  if (!entry || !entry.invoice) return;
+  const id = entry.invoice.id;
+  closeCustomerDetail();
+  viewInvoice(id);
 }
 
 function normalizeInvoiceFinancials(invoice) {
@@ -663,6 +1088,24 @@ async function saveInvoiceOnly() {
   const paymentTypeEl = document.querySelector('input[name="invoicePaymentType"]:checked');
   const paymentType = paymentTypeEl ? paymentTypeEl.value : 'cash';
 
+  // "যোগ করুন" দিয়ে আগের বাকি যোগ করা হলে সেই বাকি ইনভয়েসগুলো এখানেই পরিশোধ হবে
+  let mergeEntries = [];
+  if (mergedDueState && !isEdit) {
+    const phoneKey = normalizeCustomerPhone(phone);
+    const sameCustomer = mergedDueState.phoneKey
+      ? phoneKey === mergedDueState.phoneKey
+      : mergedDueState.nameKey === name.toLowerCase();
+    if (sameCustomer) {
+      mergeEntries = mergedDueState.entries
+        .map(entry => {
+          const prev = invoices.find(inv => String(inv.id) === String(entry.id));
+          return { id: entry.id, invoiceNo: entry.invoiceNo, due: invoiceDueAmount(prev) };
+        })
+        .filter(entry => entry.due > 0.001);
+    }
+  }
+  const mergedTotal = roundMoney(mergeEntries.reduce((sum, entry) => sum + entry.due, 0));
+
   const invoice = {
     id: isEdit ? editingInvoiceId : Date.now(),
     invoiceNo: isEdit && existing && existing.invoiceNo ? existing.invoiceNo : generateInvoiceNo(nextInvoiceNumber),
@@ -670,10 +1113,16 @@ async function saveInvoiceOnly() {
     discount: discount, discountAmount: discountAmount, discountType: discountType,
     paymentType: paymentType,
     paymentStatus: paymentType === 'due' ? 'due' : 'paid',
-    dueAmount: paymentType === 'due' ? total : 0,
+    dueAmount: paymentType === 'due' ? roundMoney(total + mergedTotal) : 0,
     cashBalanceApplied: paymentType === 'cash',
+    mergedDueTotal: mergedTotal,
+    mergedDueEntries: mergeEntries.map(entry => ({ id: entry.id, invoiceNo: entry.invoiceNo, amount: entry.due })),
     date: isEdit && existing && existing.date ? existing.date : new Date().toISOString()
   };
+  if (isEdit && existing) {
+    invoice.mergedDueTotal = roundMoney(safeNum(existing.mergedDueTotal));
+    invoice.mergedDueEntries = Array.isArray(existing.mergedDueEntries) ? existing.mergedDueEntries : [];
+  }
 
   const costResult = calculateInvoiceCost(invoice);
   if (costResult.missingCostItems.length) {
@@ -689,6 +1138,8 @@ async function saveInvoiceOnly() {
       nextInvoiceNumber++;
       localStorage.setItem('pos_next_inv_no', nextInvoiceNumber.toString());
     }
+    // যোগ করা আগের বাকি ইনভয়েসগুলো পরিশোধ/হস্তান্তর হিসেবে বন্ধ করা হয়
+    if (mergeEntries.length) settleMergedDueInvoices(invoice, mergeEntries, paymentType === 'cash');
     localStorage.setItem('pos_invoices', JSON.stringify(invoices));
     resetForm();
     updateStats();
@@ -698,10 +1149,11 @@ async function saveInvoiceOnly() {
 
     // নগদ বিক্রয়ের অঙ্ক স্বয়ংক্রিয়ভাবে অপারেশনাল ক্যাশ ব্যালেন্সে যোগ/সমন্বয় হয়
     // পুরোনো (ক্যাশ-ট্র্যাকিংয়ের আগের) ইনভয়েস এডিট করলে ব্যালেন্স দ্বিগুণ হয় না
+    const payableTotal = invoicePayableTotal(invoice);
     const cashTracked = !isEdit || (existing && existing.cashBalanceApplied === true);
-    const cashAppliedNow = paymentType === 'cash' && cashTracked ? roundMoney(total) : 0;
+    const cashAppliedNow = paymentType === 'cash' && cashTracked ? payableTotal : 0;
     const cashAppliedBefore = isEdit && existing && existing.cashBalanceApplied === true
-      ? roundMoney(existing.total) : 0;
+      ? invoicePayableTotal(existing) : 0;
     const cashDelta = roundMoney(cashAppliedNow - cashAppliedBefore);
     if (cashDelta) applyOperationalCashDelta(cashDelta, 'sale');
 
@@ -780,13 +1232,18 @@ function generateWhatsAppMessage(inv) {
     msg += `━━━━━━━━━━━━━━━━━━\n`;
   }
   msg += `*মোট টাকার পরিমাণ = ৳${toBnNum(safeNum(inv.total))} টাকা*\n`;
+  const msgMergedDue = Math.max(0, safeNum(inv.mergedDueTotal));
+  if (msgMergedDue > 0.001) {
+    msg += `পূর্বের বাকি যোগ হয়েছে: ৳${toBnNum(msgMergedDue)}\n`;
+    msg += `*মোট পরিশোধযোগ্য: ৳${toBnNum(invoicePayableTotal(inv))}*\n`;
+  }
   msg += `━━━━━━━━━━━━━━━━━━\n`;
 
   // বাকি (Due) বিক্রয় হলে মেসেজেই স্পষ্ট করে মোট বিল ও বাকির পরিমাণ যায়
   const msgDue = invoiceDueAmount(inv);
   if (msgDue > 0.001) {
     msg += `${E ? '📌' : '>>'} এই বিলটি *বাকি (বাকিতে বিক্রয়)* হিসেবে রেকর্ড করা হয়েছে।\n`;
-    msg += `মোট বিলের পরিমাণ: ৳${toBnNum(safeNum(inv.total))}\n`;
+    msg += `মোট বিলের পরিমাণ: ৳${toBnNum(invoicePayableTotal(inv))}\n`;
     msg += `*বাকি রয়েছে: ৳${toBnNum(msgDue)}*\n`;
     msg += `অনুগ্রহ করে বাকি টাকাটি পরিশোধ করে আমাদের সহযোগিতা করবেন।\n`;
   }
@@ -823,6 +1280,8 @@ function resendWhatsApp() {
 
 function resetForm() {
   editingInvoiceId = null;
+  mergedDueState = null;
+  updateMergedDueBanner();
   document.getElementById('customerName').value = 'ABC Computer (Walk-in)';
   document.getElementById('customerPhone').value = '01877987587';
   document.getElementById('itemsContainer').innerHTML = '';
@@ -855,6 +1314,10 @@ function generatePrintHTML(inv) {
   if (inv.subtotal && inv.subtotal !== inv.total) {
     totalsHtml += `<div class="line"><span>সাবটোটাল:</span><span>৳${toBnNum(safeNum(inv.subtotal))}</span></div>`;
     totalsHtml += `<div class="line discount"><span>ডিসকাউন্ট:</span><span>-৳${toBnNum(safeNum(inv.discount))}</span></div>`;
+  }
+  if (safeNum(inv.mergedDueTotal) > 0.001) {
+    totalsHtml += `<div class="line"><span>মূল বিল:</span><span>৳${toBnNum(safeNum(inv.total))}</span></div>`;
+    totalsHtml += `<div class="line"><span>পূর্বের বাকি:</span><span>৳${toBnNum(safeNum(inv.mergedDueTotal))}</span></div>`;
   }
 
   const logoHtml = biz.logo ? `
@@ -901,7 +1364,7 @@ function generatePrintHTML(inv) {
 
 <div class="print-totals">
   ${totalsHtml}
-  <div class="final-total">সর্বমোট: ৳${toBnNum(safeNum(inv.total))}</div>
+  <div class="final-total">সর্বমোট: ৳${toBnNum(invoicePayableTotal(inv))}</div>
 </div>
 
 <div class="print-footer">
@@ -998,9 +1461,12 @@ function printCurrent() {
 function renderInvoices() {
   updateCustomerProfitBadge();
   renderDueList();
+  renderCustomerList();
   const list = document.getElementById('invoiceList');
-  const monthFilter = document.getElementById('monthFilter').value;
-  const search = document.getElementById('searchFilter').value.toLowerCase();
+  const monthFilterEl = document.getElementById('monthFilter');
+  const searchFilterEl = document.getElementById('searchFilter');
+  const monthFilter = monthFilterEl ? monthFilterEl.value : '';
+  const search = (searchFilterEl ? searchFilterEl.value : '').toLowerCase();
 
   let filtered = invoices.filter(inv => {
     if (monthFilter) {
@@ -1075,21 +1541,28 @@ function getDueInvoices() {
 }
 
 function switchSalesView(view) {
-  salesActiveView = view === 'due' ? 'due' : 'sales';
+  salesActiveView = view === 'due' ? 'due' : (view === 'customers' ? 'customers' : 'sales');
   applySalesView();
 }
 
-// বিক্রয় ট্যাবে "বিক্রয় ও ইনভয়েস" আর "বাকির তালিকা" — একটাই দেখায়
+// বিক্রয় ও ইনভয়েস / বাকির তালিকা / কাস্টমার তালিকা — একসাথে একটাই দেখায়
 function applySalesView() {
-  const main = document.getElementById('salesMainView');
-  const due = document.getElementById('salesDueView');
-  const activeSalesTab = !document.querySelector('[data-tab-panel="sales"]').hidden;
-  if (main) main.hidden = salesActiveView !== 'sales';
-  if (due) due.hidden = salesActiveView !== 'due';
+  const views = {
+    sales: document.getElementById('salesMainView'),
+    due: document.getElementById('salesDueView'),
+    customers: document.getElementById('salesCustomersView')
+  };
+  const salesPanel = document.querySelector('[data-tab-panel="sales"]');
+  const activeSalesTab = salesPanel ? !salesPanel.hidden : false;
+  Object.keys(views).forEach(key => {
+    if (views[key]) views[key].hidden = salesActiveView !== key;
+  });
   document.querySelectorAll('[data-sales-view]').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.salesView === salesActiveView);
   });
-  if (activeSalesTab && salesActiveView === 'due') renderDueList();
+  if (!activeSalesTab) return;
+  if (salesActiveView === 'due') renderDueList();
+  if (salesActiveView === 'customers') renderCustomerList();
 }
 
 function renderDueList() {
@@ -1122,7 +1595,7 @@ function renderDueList() {
     <div class="due-amount">বাকি ${formatMoney(due)}</div>
   </div>
   <div class="due-meta">${phone ? '📱 ' + escapeHtml(phone) + ' • ' : ''}📅 ${formatDate(inv.date)}</div>
-  <div class="due-meta">মোট বিল ${formatMoney(inv.total)}${settledReceived > 0 ? ' • জমা ' + formatMoney(settledReceived) : ''}${settledDiscount > 0 ? ' • ছাড় ' + formatMoney(settledDiscount) : ''}</div>
+  <div class="due-meta">মোট বিল ${formatMoney(invoicePayableTotal(inv))}${settledReceived > 0 ? ' • জমা ' + formatMoney(settledReceived) : ''}${settledDiscount > 0 ? ' • ছাড় ' + formatMoney(settledDiscount) : ''}</div>
   <div class="due-actions">
     <button type="button" class="due-pay" onclick="openDueSettlement(${safeNum(inv.id)})">✅ পরিশোধ করুন</button>
     <button type="button" class="due-wa" onclick="sendDueReminder(${safeNum(inv.id)})">📱 WhatsApp রিমাইন্ডার</button>
@@ -1140,7 +1613,7 @@ function openDueSettlement(id) {
   const info = document.getElementById('dueSettleInfo');
   if (info) {
     info.innerHTML = `<div><strong>${escapeHtml(inv.customer || '')}</strong> · ইনভয়েস ${escapeHtml(inv.invoiceNo || '')}</div>
-      <div>মোট বিল: ${formatMoney(inv.total)}</div>
+      <div>মোট বিল: ${formatMoney(invoicePayableTotal(inv))}</div>
       <div style="color:#dc2626;font-weight:800;">বর্তমান বাকি: ${formatMoney(due)}</div>`;
   }
   const receivedEl = document.getElementById('dueSettleReceived');
@@ -1264,6 +1737,8 @@ function editInvoice(id) {
 
   editingInvoiceId = inv.id;
   currentInvoiceId = inv.id;
+  mergedDueState = null;
+  updateMergedDueBanner();
 
   document.getElementById('customerName').value = inv.customer || '';
   document.getElementById('customerPhone').value = inv.phone || '';
@@ -1334,6 +1809,20 @@ function viewInvoice(id) {
     <span>সর্বমোট</span>
     <span>${formatMoney(financials.total)}</span>
   </div>
+  ${safeNum(inv.mergedDueTotal) > 0.001 ? `
+  <div style="display:flex;justify-content:space-between;padding:6px 0;font-size:13px;font-weight:700;color:var(--gray-600,#475569);">
+    <span>➕ পূর্বের বাকি যোগ হয়েছে</span>
+    <span>${formatMoney(safeNum(inv.mergedDueTotal))}</span>
+  </div>
+  <div style="display:flex;justify-content:space-between;padding:8px 0;font-size:16px;font-weight:800;color:var(--dark);">
+    <span>মোট পরিশোধযোগ্য</span>
+    <span>${formatMoney(invoicePayableTotal(inv))}</span>
+  </div>` : ''}
+  ${invoiceDueAmount(inv) > 0.001 ? `
+  <div style="display:flex;justify-content:space-between;padding:6px 0;font-size:13px;font-weight:800;color:#dc2626;">
+    <span>বাকি আছে</span>
+    <span>${formatMoney(invoiceDueAmount(inv))}</span>
+  </div>` : ''}
   <div style="margin-top:12px;padding:12px;background:#ecfdf5;border-radius:10px;">
     <div style="display:flex;justify-content:space-between;font-weight:700;color:var(--dark);">
         <span>মোট কস্ট</span>
@@ -1364,8 +1853,10 @@ async function deleteInvoice(id) {
     renderInvoices();
     renderSalesMetrics();
     if (removedInvoice && removedInvoice.cashBalanceApplied === true) {
-      applyOperationalCashDelta(-roundMoney(removedInvoice.total), 'sale_delete');
+      applyOperationalCashDelta(-invoicePayableTotal(removedInvoice), 'sale_delete');
     }
+    // এই বিলে যোগ করা আগের বাকি ফেরত বাকি হিসেবে ফিরে আসে (টাকা দ্বিগুণ/হারায় না)
+    restoreMergedDueForDeletedInvoice(removedInvoice);
 
     if (currentUserId) {
       showToast('✓ ইনভয়েস লোকালি মুছে ফেলা হয়েছে — ক্লাউডে সিঙ্ক হচ্ছে');
