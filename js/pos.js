@@ -1518,7 +1518,8 @@ function quickResend(id) {
 /* ================= বাকির তালিকা (Customer Due List) ================= */
 
 let salesActiveView = 'sales';
-let pendingDueSettlementId = null;
+let pendingDueSettlement = null; // { ids: [...], customer: '', phone: '' }
+let currentDueGroups = [];
 
 // একটা ইনভয়েসে এখন কত টাকা বাকি আছে
 function invoiceDueAmount(inv) {
@@ -1565,70 +1566,197 @@ function applySalesView() {
   if (salesActiveView === 'customers') renderCustomerList();
 }
 
+// ফোন (ফোন না থাকলে নাম) দিয়ে একই কাস্টমারের সব বাকি একসাথে গ্রুপ করা হয়
+function dueCustomerGroupKey(inv) {
+  if (!inv) return '';
+  const phoneKey = normalizeCustomerPhone(inv.phone);
+  if (phoneKey) return 'p:' + phoneKey;
+  const nameKey = String(inv.customer === undefined || inv.customer === null ? '' : inv.customer).trim().toLowerCase();
+  return nameKey ? 'n:' + nameKey : '';
+}
+
+function formatDueDayLabel(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (isNaN(date.getTime())) return '';
+  const months = ['জানু', 'ফেব্রু', 'মার্চ', 'এপ্রি', 'মে', 'জুন', 'জুলা', 'আগ', 'সেপ্টে', 'অক্টো', 'নভে', 'ডিসে'];
+  return toBnNum(date.getDate()) + ' ' + months[date.getMonth()];
+}
+
+// বাকির তালিকার জন্য গ্রুপ: এক কাস্টমার = এক সারি (একাধিক তারিখের বাকি একসাথে)
+function getGroupedDueCustomers() {
+  const map = new Map();
+  getDueInvoices().forEach(inv => {
+    const key = dueCustomerGroupKey(inv);
+    if (!key) return;
+    let group = map.get(key);
+    if (!group) {
+      group = { key, name: '', phone: '', latestDate: '', invoices: [], totalDue: 0 };
+      map.set(key, group);
+    }
+    const name = String(inv.customer === undefined || inv.customer === null ? '' : inv.customer).trim();
+    const phone = String(inv.phone === undefined || inv.phone === null ? '' : inv.phone).trim();
+    if (!group.phone && phone) group.phone = normalizeCustomerPhone(phone) || phone;
+    if (name && (!group.name || String(inv.date || '') >= String(group.latestDate || ''))) {
+      group.name = name;
+      group.latestDate = inv.date || '';
+    }
+    group.invoices.push(inv);
+    group.totalDue += invoiceDueAmount(inv);
+  });
+
+  return [...map.values()].map(group => {
+    // পুরোনো বিল আগে — আংশিক পরিশোধে আগের বাকি আগে মেটে
+    group.invoices.sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))
+      || String(a.id || '').localeCompare(String(b.id || '')));
+    const oldest = group.invoices[0] || {};
+    const newest = group.invoices[group.invoices.length - 1] || {};
+    return {
+      ...group,
+      totalDue: roundMoney(group.totalDue),
+      count: group.invoices.length,
+      oldestDate: oldest.date || '',
+      newestDate: newest.date || ''
+    };
+  }).sort((a, b) => String(b.newestDate || '').localeCompare(String(a.newestDate || ''))
+    || b.totalDue - a.totalDue
+    || String(a.name || '').localeCompare(String(b.name || '')));
+}
+
 function renderDueList() {
   const wrap = document.getElementById('dueList');
   if (!wrap) return;
-  const list = getDueInvoices();
-  const total = list.reduce((sum, inv) => sum + invoiceDueAmount(inv), 0);
+  const groups = getGroupedDueCustomers();
+  currentDueGroups = groups;
+  const total = roundMoney(groups.reduce((sum, group) => sum + group.totalDue, 0));
   const totalEl = document.getElementById('dueListTotal');
   const countEl = document.getElementById('dueListCount');
   if (totalEl) totalEl.textContent = formatMoney(total);
-  if (countEl) countEl.textContent = toBnNum(list.length) + ' জন';
+  if (countEl) countEl.textContent = toBnNum(groups.length) + ' জন';
 
-  if (!list.length) {
+  if (!groups.length) {
     wrap.innerHTML = '<div class="empty"><div class="icon">✅</div><div>এই মুহূর্তে কোনো বাকি নেই</div></div>';
     return;
   }
 
-  wrap.innerHTML = list.map(inv => {
-    const due = invoiceDueAmount(inv);
-    const phone = String(inv.phone || '').trim();
-    const settledReceived = safeNum(inv.settledReceived);
-    const settledDiscount = safeNum(inv.settledDiscount);
-    return `
-<div class="due-item">
+  wrap.innerHTML = groups.map((group, index) => {
+    const dateRange = group.oldestDate && group.newestDate && formatDate(group.oldestDate) !== formatDate(group.newestDate)
+      ? formatDate(group.oldestDate) + ' – ' + formatDate(group.newestDate)
+      : formatDate(group.newestDate || group.oldestDate);
+    const breakdown = group.invoices
+      .map(inv => `${formatDueDayLabel(inv.date)}: ${formatMoney(invoiceDueAmount(inv))}`)
+      .join(' + ');
+    const detailsHtml = group.invoices.map(inv => {
+      const due = invoiceDueAmount(inv);
+      const settledReceived = safeNum(inv.settledReceived);
+      const settledDiscount = safeNum(inv.settledDiscount);
+      const itemNames = (Array.isArray(inv.items) ? inv.items : [])
+        .map(item => `${escapeHtml(item.name || '')} × ${toBnNum(safeNum(item.qty))}`).join(', ');
+      return `<div class="due-detail-row">
   <div class="due-item-top">
     <div>
       <div class="due-inv">${escapeHtml(inv.invoiceNo || 'N/A')}</div>
-      <div class="due-customer">👤 ${escapeHtml(inv.customer || '')}</div>
+      <div class="due-meta">📅 ${formatDate(inv.date)} • ⏰ ${formatTime(inv.date)}</div>
     </div>
-    <div class="due-amount">বাকি ${formatMoney(due)}</div>
+    <div class="due-amount" style="font-size:14px;">বাকি ${formatMoney(due)}</div>
   </div>
-  <div class="due-meta">${phone ? '📱 ' + escapeHtml(phone) + ' • ' : ''}📅 ${formatDate(inv.date)}</div>
+  ${itemNames ? `<div class="due-meta">🛠️ ${itemNames}</div>` : ''}
   <div class="due-meta">মোট বিল ${formatMoney(invoicePayableTotal(inv))}${settledReceived > 0 ? ' • জমা ' + formatMoney(settledReceived) : ''}${settledDiscount > 0 ? ' • ছাড় ' + formatMoney(settledDiscount) : ''}</div>
+  <div style="margin-top:6px;"><button type="button" class="mini-btn pay" onclick="viewInvoice(${safeNum(inv.id)})">🧾 ইনভয়েস দেখুন</button></div>
+</div>`;
+    }).join('');
+
+    return `
+<div class="due-item due-group">
+  <div class="due-item-top">
+    <div>
+      <div class="due-customer">👤 ${escapeHtml(group.name || 'নামহীন কাস্টমার')}</div>
+      <div class="due-meta">${group.phone ? '📱 ' + escapeHtml(group.phone) + ' • ' : ''}🧾 ${toBnNum(group.count)}টি বাকি বিল</div>
+    </div>
+    <div class="due-amount">বাকি ${formatMoney(group.totalDue)}</div>
+  </div>
+  <div class="due-meta">📅 ${dateRange}</div>
+  <div class="due-breakdown">${breakdown} = ${formatMoney(group.totalDue)}</div>
   <div class="due-actions">
-    <button type="button" class="due-pay" onclick="openDueSettlement(${safeNum(inv.id)})">✅ পরিশোধ করুন</button>
-    <button type="button" class="due-wa" onclick="sendDueReminder(${safeNum(inv.id)})">📱 WhatsApp রিমাইন্ডার</button>
+    <button type="button" class="due-pay" onclick="openDueSettlementByGroup(${index})">✅ পরিশোধ করুন</button>
+    <button type="button" class="due-wa" onclick="sendGroupDueReminder(${index})">📱 WhatsApp রিমাইন্ডার</button>
+    <button type="button" class="due-detail-btn" id="dueGroupToggle${index}" onclick="toggleDueGroupDetails(${index})">🔽 বিস্তারিত দেখুন</button>
+  </div>
+  <div class="due-group-details" id="dueGroupDetails${index}" hidden>
+    ${detailsHtml}
   </div>
 </div>`;
   }).join('');
 }
 
-function openDueSettlement(id) {
-  const inv = invoices.find(i => String(i.id) === String(id));
-  if (!inv) return showToast('ইনভয়েস পাওয়া যায়নি', 'error');
-  const due = invoiceDueAmount(inv);
-  if (due <= 0.001) return showToast('এই ইনভয়েসে কোনো বাকি নেই');
-  pendingDueSettlementId = inv.id;
+function toggleDueGroupDetails(index) {
+  const details = document.getElementById('dueGroupDetails' + index);
+  if (!details) return;
+  details.hidden = !details.hidden;
+  const btn = document.getElementById('dueGroupToggle' + index);
+  if (btn) btn.textContent = details.hidden ? '🔽 বিস্তারিত দেখুন' : '🔼 বিস্তারিত লুকান';
+}
+
+function sortDueInvoicesForSettlement(list) {
+  return (Array.isArray(list) ? list : []).slice().sort((a, b) =>
+    String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+}
+
+function pendingDueInvoices() {
+  if (!pendingDueSettlement || !Array.isArray(pendingDueSettlement.ids)) return [];
+  const ids = new Set(pendingDueSettlement.ids.map(id => String(id)));
+  return sortDueInvoicesForSettlement(invoices.filter(inv =>
+    inv && ids.has(String(inv.id)) && invoiceDueAmount(inv) > 0.001));
+}
+
+function openDueSettlementForInvoices(ids, customerName, customerPhone) {
+  const idSet = new Set((Array.isArray(ids) ? ids : []).map(id => String(id)));
+  const list = sortDueInvoicesForSettlement(invoices.filter(inv =>
+    inv && idSet.has(String(inv.id)) && invoiceDueAmount(inv) > 0.001));
+  if (!list.length) return showToast('এই বিলে কোনো বাকি নেই');
+  const totalDue = roundMoney(list.reduce((sum, inv) => sum + invoiceDueAmount(inv), 0));
+  const name = customerName || (list[list.length - 1].customer || '');
+  const phone = customerPhone || (list[list.length - 1].phone || '');
+  pendingDueSettlement = {
+    ids: list.map(inv => inv.id),
+    customer: name,
+    phone: phone
+  };
   const info = document.getElementById('dueSettleInfo');
   if (info) {
-    info.innerHTML = `<div><strong>${escapeHtml(inv.customer || '')}</strong> · ইনভয়েস ${escapeHtml(inv.invoiceNo || '')}</div>
-      <div>মোট বিল: ${formatMoney(invoicePayableTotal(inv))}</div>
-      <div style="color:#dc2626;font-weight:800;">বর্তমান বাকি: ${formatMoney(due)}</div>`;
+    const breakdown = list.map(inv => `${formatDueDayLabel(inv.date)}: ${formatMoney(invoiceDueAmount(inv))}`).join(' + ');
+    info.innerHTML = `<div><strong>${escapeHtml(name || 'কাস্টমার')}</strong>${phone ? ' · 📱 ' + escapeHtml(phone) : ''}</div>
+      <div>${list.length > 1
+        ? toBnNum(list.length) + 'টি বিল · ' + list.map(inv => escapeHtml(inv.invoiceNo || 'N/A')).join(', ')
+        : 'ইনভয়েস ' + escapeHtml(list[0].invoiceNo || 'N/A') + ' · মোট বিল: ' + formatMoney(invoicePayableTotal(list[0]))}</div>
+      <div class="due-meta" style="font-weight:700;color:var(--gray-700);">${breakdown} = ${formatMoney(totalDue)}</div>
+      <div style="color:#dc2626;font-weight:800;">${list.length > 1 ? 'মোট বাকি' : 'বর্তমান বাকি'}: ${formatMoney(totalDue)}</div>`;
   }
   const receivedEl = document.getElementById('dueSettleReceived');
   const discountEl = document.getElementById('dueSettleDiscount');
-  if (receivedEl) receivedEl.value = String(due);
+  if (receivedEl) receivedEl.value = String(totalDue);
   if (discountEl) discountEl.value = '0';
   updateDueSettlePreview();
   const modal = document.getElementById('dueSettleModal');
   if (modal) modal.classList.add('active');
 }
 
+function openDueSettlement(id) {
+  const inv = invoices.find(i => String(i.id) === String(id));
+  if (!inv) return showToast('ইনভয়েস পাওয়া যায়নি', 'error');
+  if (invoiceDueAmount(inv) <= 0.001) return showToast('এই ইনভয়েসে কোনো বাকি নেই');
+  openDueSettlementForInvoices([inv.id], inv.customer || '', inv.phone || '');
+}
+
+function openDueSettlementByGroup(index) {
+  const group = currentDueGroups[index];
+  if (!group) return showToast('বাকির হিসাব পাওয়া যায়নি', 'error');
+  openDueSettlementForInvoices(group.invoices.map(inv => inv.id), group.name, group.phone);
+}
+
 function closeDueSettlementModal() {
   const modal = document.getElementById('dueSettleModal');
   if (modal) modal.classList.remove('active');
-  pendingDueSettlementId = null;
+  pendingDueSettlement = null;
 }
 
 function readDueSettleInputs() {
@@ -1640,62 +1768,93 @@ function readDueSettleInputs() {
 }
 
 function updateDueSettlePreview() {
-  const inv = invoices.find(i => String(i.id) === String(pendingDueSettlementId));
   const el = document.getElementById('dueSettlePreview');
-  if (!inv || !el) return;
-  const due = invoiceDueAmount(inv);
+  const list = pendingDueInvoices();
+  if (!list.length || !el) return;
+  const due = roundMoney(list.reduce((sum, inv) => sum + invoiceDueAmount(inv), 0));
   const { received, discount } = readDueSettleInputs();
   const remaining = Math.max(0, roundMoney(due - received - discount));
-  el.innerHTML = `প্রাপ্ত: <strong>${formatMoney(received)}</strong> · ডিসকাউন্ট: <strong>${formatMoney(discount)}</strong> · বাকি থাকবে: <strong>${formatMoney(remaining)}</strong>`
+  el.innerHTML = `মোট বাকি: <strong>${formatMoney(due)}</strong> · প্রাপ্ত: <strong>${formatMoney(received)}</strong> · ডিসকাউন্ট: <strong>${formatMoney(discount)}</strong> · বাকি থাকবে: <strong>${formatMoney(remaining)}</strong>`
     + (remaining <= 0.001 && (received + discount) > 0
-      ? ' · <span style="color:#16a34a;font-weight:800;">সম্পূর্ণ পরিশোধ হবে</span>'
+      ? ' · <span style="color:#16a34a;font-weight:800;">' + (list.length > 1 ? 'সব বিল সম্পূর্ণ পরিশোধ হবে' : 'সম্পূর্ণ পরিশোধ হবে') + '</span>'
       : (received + discount) > due + 0.001 ? ' · <span style="color:#dc2626;font-weight:800;">বাকির চেয়ে বেশি</span>' : '');
 }
 
 function confirmDueSettlement() {
-  const inv = invoices.find(i => String(i.id) === String(pendingDueSettlementId));
-  if (!inv) { closeDueSettlementModal(); return showToast('ইনভয়েস পাওয়া যায়নি', 'error'); }
-  const due = invoiceDueAmount(inv);
+  const list = pendingDueInvoices();
+  if (!list.length) {
+    closeDueSettlementModal();
+    return showToast('পরিশোধের জন্য কোনো বাকি পাওয়া যায়নি', 'error');
+  }
+  const totalDue = roundMoney(list.reduce((sum, inv) => sum + invoiceDueAmount(inv), 0));
   const { received, discount } = readDueSettleInputs();
   if (received + discount <= 0) return showToast('প্রাপ্ত টাকা অথবা ডিসকাউন্টের পরিমাণ দিন', 'error');
-  if (received + discount - due > 0.001) {
-    return showToast('প্রাপ্ত টাকা + ডিসকাউন্ট বর্তমান বাকি ' + formatMoney(due) + ' এর চেয়ে বেশি হতে পারবে না', 'error');
+  if (received + discount - totalDue > 0.001) {
+    return showToast('প্রাপ্ত টাকা + ডিসকাউন্ট বর্তমান বাকি ' + formatMoney(totalDue) + ' এর চেয়ে বেশি হতে পারবে না', 'error');
   }
 
   const applied = roundMoney(received + discount);
-  inv.settlements = Array.isArray(inv.settlements) ? inv.settlements : [];
-  inv.settlements.push({
-    id: 'stl-' + Date.now(),
-    date: new Date().toISOString(),
-    received: received,
-    discount: discount,
-    applied: applied
+  const now = new Date().toISOString();
+  let remainingApplied = applied;
+  let remainingDiscount = discount;
+  const touched = [];
+  const receipts = [];
+
+  // পুরোনো বিল আগে (FIFO): প্রতিটি বিলের যতটা বাকি মেটে, ঠিক ততটাই তার বিপরীতে রেকর্ড হয়
+  list.forEach((inv, index) => {
+    if (remainingApplied <= 0.001) return;
+    const invDue = invoiceDueAmount(inv);
+    if (invDue <= 0.001) return;
+    const alloc = roundMoney(Math.min(invDue, remainingApplied));
+    if (alloc <= 0.001) return;
+    const discountPart = roundMoney(Math.min(remainingDiscount, alloc));
+    const receivedPart = roundMoney(alloc - discountPart);
+    remainingApplied = roundMoney(remainingApplied - alloc);
+    remainingDiscount = roundMoney(Math.max(0, remainingDiscount - discountPart));
+
+    inv.settlements = Array.isArray(inv.settlements) ? inv.settlements : [];
+    inv.settlements.push({
+      id: 'stl-' + Date.now() + '-' + index,
+      date: now,
+      received: receivedPart,
+      discount: discountPart,
+      applied: alloc,
+      source: list.length > 1 ? 'group_settlement' : 'settlement'
+    });
+    inv.settledReceived = roundMoney(safeNum(inv.settledReceived) + receivedPart);
+    inv.settledDiscount = roundMoney(safeNum(inv.settledDiscount) + discountPart);
+    inv.dueAmount = roundMoney(Math.max(0, invDue - alloc));
+    inv.paymentStatus = inv.dueAmount > 0.001 ? 'due' : 'paid';
+    inv.lastSettlementAt = now;
+    touched.push(inv);
+    receipts.push(receivedPart);
   });
-  inv.settledReceived = roundMoney(safeNum(inv.settledReceived) + received);
-  inv.settledDiscount = roundMoney(safeNum(inv.settledDiscount) + discount);
-  inv.dueAmount = roundMoney(due - applied);
-  inv.paymentStatus = inv.dueAmount > 0.001 ? 'due' : 'paid';
-  inv.lastSettlementAt = new Date().toISOString();
+
+  if (!touched.length) return showToast('পরিশোধ রেকর্ড করা যায়নি', 'error');
+  const cashReceived = roundMoney(receipts.reduce((sum, amount) => sum + amount, 0));
+  const remainingTotal = roundMoney(list.reduce((sum, inv) => sum + invoiceDueAmount(inv), 0));
 
   localStorage.setItem('pos_invoices', JSON.stringify(invoices));
   // শুধু হাতে আসা টাকাই ক্যাশে যোগ হয়; ডিসকাউন্ট ক্যাশে যোগ হয় না
-  if (received > 0 && typeof applyOperationalCashDelta === 'function') {
-    applyOperationalCashDelta(received, 'due_settlement');
-  } else if (received > 0) {
-    setExpectedCashBalance(expectedCashBalance + received);
+  if (cashReceived > 0 && typeof applyOperationalCashDelta === 'function') {
+    applyOperationalCashDelta(cashReceived, 'due_settlement');
+  } else if (cashReceived > 0) {
+    setExpectedCashBalance(expectedCashBalance + cashReceived);
   }
-  if (currentUserId) saveInvoiceToFirebase(inv);
+  if (currentUserId) touched.forEach(inv => saveInvoiceToFirebase(inv));
 
-  const invoiceNo = inv.invoiceNo || '';
+  const label = touched.length > 1
+    ? toBnNum(touched.length) + 'টি বিল'
+    : (touched[0].invoiceNo || '');
   closeDueSettlementModal();
   renderInvoices();
   renderSalesMetrics();
   updateStats();
   try { renderFinanceSummary(); } catch (e) { }
-  showToast('✓ ' + invoiceNo + ' — ' + formatMoney(applied) + ' পরিশোধ হয়েছে'
-    + (received > 0 ? ' · ক্যাশে ' + formatMoney(received) + ' যোগ হয়েছে' : '')
+  showToast('✓ ' + label + ' — ' + formatMoney(applied) + ' পরিশোধ হয়েছে'
+    + (cashReceived > 0 ? ' · ক্যাশে ' + formatMoney(cashReceived) + ' যোগ হয়েছে' : '')
     + (discount > 0 ? ' · ছাড় ' + formatMoney(discount) : '')
-    + (inv.dueAmount > 0.001 ? ' · বাকি ' + formatMoney(inv.dueAmount) : ' · সম্পূর্ণ পরিশোধ'));
+    + (remainingTotal > 0.001 ? ' · বাকি ' + formatMoney(remainingTotal) : ' · সম্পূর্ণ পরিশোধ'));
 }
 
 function buildDueReminderMessage(inv) {
@@ -1727,6 +1886,50 @@ function sendDueReminder(id) {
     openWhatsAppMessage(inv.phone, buildDueReminderMessage(inv));
   } catch (err) {
     console.error('sendDueReminder error:', err);
+    showToast('WhatsApp খোলা যায়নি', 'error');
+  }
+}
+
+// একই কাস্টমারের সব বাকি একসাথে একটি মেসেজে (গ্রুপ করা বাকির তালিকার রিমাইন্ডার)
+function buildGroupDueReminderMessage(group) {
+  const biz = getBusinessInfo();
+  const E = EMOJI_OK;
+  const list = (group && Array.isArray(group.invoices) ? group.invoices : [])
+    .filter(inv => invoiceDueAmount(inv) > 0.001)
+    .slice()
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+  const totalDue = roundMoney(list.reduce((sum, inv) => sum + invoiceDueAmount(inv), 0));
+  const multi = list.length > 1;
+  const name = (group && group.name) || 'কাস্টমার';
+  let msg = `আসসালামু আলাইকুম ${E ? '🧾' : ''}\n\n`;
+  msg += `জনাব/জনাবা *${name}*,\n`;
+  msg += `*${biz.name}*-এ আপনার ${multi ? 'একাধিক বিলের' : 'বিলের'} বাকির হিসাব নিচে দেওয়া হলো:\n\n`;
+  msg += `${E ? '📋' : '>>'} বাকির বিবরণ (${toBnNum(list.length)}টি বিল):\n`;
+  list.forEach(inv => {
+    const due = invoiceDueAmount(inv);
+    const invNo = inv.invoiceNo ? ` (${inv.invoiceNo})` : '';
+    const dateLabel = formatDate(inv.date);
+    msg += `${E ? '▸' : '>>'} ${dateLabel ? dateLabel + ' তারিখের বিল' : 'বিল'}${invNo}: *৳${toBnNum(due)}*\n`;
+  });
+  msg += `━━━━━━━━━━━━━━━━━━\n`;
+  msg += `*মোট বাকি: ৳${toBnNum(totalDue)}*\n\n`;
+  msg += `অনুগ্রহ করে মোট বাকি টাকাটি পরিশোধ করে আমাদের সহযোগিতা করবেন।\n`;
+  msg += `ধন্যবাদ।\n\n`;
+  msg += `━━━━━━━━━━━━━━━━━━\n`;
+  msg += `*${biz.name}* - ${biz.tagline}\n`;
+  msg += `${E ? '📞' : 'phone:'} ${biz.phone}`;
+  return msg;
+}
+
+function sendGroupDueReminder(index) {
+  const group = currentDueGroups[index];
+  if (!group) return showToast('বাকির হিসাব পাওয়া যায়নি', 'error');
+  const list = (group.invoices || []).filter(inv => invoiceDueAmount(inv) > 0.001);
+  if (!list.length) return showToast('এই কাস্টমারের কোনো বাকি নেই');
+  try {
+    openWhatsAppMessage(group.phone, buildGroupDueReminderMessage({ ...group, invoices: list }));
+  } catch (err) {
+    console.error('sendGroupDueReminder error:', err);
     showToast('WhatsApp খোলা যায়নি', 'error');
   }
 }
