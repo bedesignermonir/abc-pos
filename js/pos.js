@@ -3,6 +3,8 @@
  * Module: js/pos.js
  */
 
+const DEFAULT_BRAND_LOGO = './abclogo.svg';
+
 let currentLogoDataUrl = null;
 
 let editingInvoiceId = null;
@@ -94,6 +96,11 @@ function removeBusinessLogo() {
   if (urlInput) urlInput.value = '';
 }
 
+function getBrandLogoUrl(biz) {
+  const info = biz || getBusinessInfo();
+  return (info && info.logo) ? info.logo : DEFAULT_BRAND_LOGO;
+}
+
 function applyBusinessBranding() {
   const biz = getBusinessInfo();
   const brandH1 = document.querySelector('.brand-text h1');
@@ -103,13 +110,10 @@ function applyBusinessBranding() {
 
   const logoEl = document.querySelector('.header .logo');
   if (logoEl) {
-    if (biz.logo) {
-      logoEl.innerHTML = `<img src="${biz.logo}" alt="Logo" style="width:100%;height:100%;object-fit:cover;border-radius:14px;">`;
-      logoEl.style.background = 'transparent';
-    } else {
-      logoEl.textContent = (biz.name || 'A').trim().charAt(0).toUpperCase();
-      logoEl.style.background = 'linear-gradient(135deg, var(--primary), var(--primary-dark))';
-    }
+    // কাস্টম লোগো না থাকলে ABC COMPUTER-এর SVG লোগো (সেটিংস থেকে বদলানো গেলে সেটাই) দেখানো হয়
+    const logoSrc = biz.logo || DEFAULT_BRAND_LOGO;
+    logoEl.innerHTML = `<img src="${escapeHtml(logoSrc)}" alt="${escapeHtml(biz.name || 'ABC COMPUTER')} logo">`;
+    logoEl.style.background = 'transparent';
   }
 }
 
@@ -807,12 +811,7 @@ function generateDueSlipHTML(payload) {
   <td class="text-right">৳${toBnNum(safeNum(entry.due))}</td>
 </tr>`).join('');
   return `
-<div class="print-header">
-  <div class="biz-name">${escapeHtml(biz.name)}</div>
-  <div class="biz-tag">${escapeHtml(biz.tagline)}</div>
-  <div class="biz-addr">${escapeHtml(biz.address)}</div>
-  <div class="biz-addr">${escapeHtml(biz.phone)}</div>
-</div>
+${buildPrintHeaderHTML(biz)}
 <div class="print-inv-no">বাকির বিবরণ</div>
 <div class="print-meta">
   <div><span>তারিখ:</span> ${formatDate(new Date().toISOString())}</div>
@@ -1296,56 +1295,159 @@ function resetForm() {
   updateCurrentInvoiceNo();
 }
 
-function generatePrintHTML(inv) {
-  const isSmallBill = inv.items.length <= 4;
-  const biz = getBusinessInfo();
+/* ───────── A5 প্রিন্ট: লোগো, দুই রঙের থিম, সোশ্যাল আইকন ও মাল্টি-পেজ ───────── */
 
-  let itemsHtml = inv.items.map((item, i) => `
-<tr>
-  <td class="text-center">${toBnNum(i + 1)}</td>
-  <td>${escapeHtml(item.name)}</td>
-  <td class="text-center">${toBnNum(safeNum(item.qty))}</td>
-  <td class="text-right">৳${toBnNum(safeNum(item.price))}</td>
-  <td class="text-right">৳${toBnNum(safeNum(item.total))}</td>
-</tr>
-  `).join('');
+// লোগো থেকে নেওয়া দুই রঙ: টিল #038181 ও কমলা #FAA51A (CSS ভেরিয়েবল .print-area-তে)
+const PRINT_SOCIAL_ICONS = [
+  { label: 'Facebook', path: 'M13.5 22v-8h2.7l.4-3.1h-3.1V8.9c0-.9.3-1.5 1.6-1.5h1.7V4.6c-.3 0-1.3-.1-2.5-.1-2.5 0-4.2 1.5-4.2 4.3v2.1H7.4V14h2.7v8h3.4z' },
+  { label: 'YouTube', path: 'M21.6 7.2a2.5 2.5 0 0 0-1.8-1.8C18.2 5 12 5 12 5s-6.2 0-7.8.4A2.5 2.5 0 0 0 2.4 7.2 26 26 0 0 0 2 12a26 26 0 0 0 .4 4.8 2.5 2.5 0 0 0 1.8 1.8C5.8 19 12 19 12 19s6.2 0 7.8-.4a2.5 2.5 0 0 0 1.8-1.8A26 26 0 0 0 22 12a26 26 0 0 0-.4-4.8zM10 15.2V8.8L15.5 12 10 15.2z' },
+  { label: 'TikTok', path: 'M16.5 3c.4 2.1 1.8 3.7 3.9 4.1v3c-1.5 0-2.9-.5-3.9-1.3v6.5c0 3.3-2.7 5.9-6 5.9s-6-2.6-6-5.9 2.7-5.9 6-5.9c.4 0 .7 0 1 .1v3.2c-.3-.1-.6-.1-1-.1-1.6 0-2.9 1.2-2.9 2.7s1.3 2.7 2.9 2.7 3-1.2 3-2.7V3h3z' },
+  { label: 'Instagram', path: 'M12 2.2c3.2 0 3.6 0 4.9.1 1.2.1 1.8.3 2.2.4.6.2 1 .5 1.4.9.4.4.7.8.9 1.4.2.4.4 1 .4 2.2.1 1.3.1 1.7.1 4.9s0 3.6-.1 4.9c-.1 1.2-.3 1.8-.4 2.2-.2.6-.5 1-.9 1.4-.4.4-.8.7-1.4.9-.4.2-1 .4-2.2.4-1.3.1-1.7.1-4.9.1s-3.6 0-4.9-.1c-1.2-.1-1.8-.3-2.2-.4-.6-.2-1-.5-1.4-.9-.4-.4-.7-.8-.9-1.4-.2-.4-.4-1-.4-2.2C2.2 15.6 2.2 15.2 2.2 12s0-3.6.1-4.9c.1-1.2.3-1.8.4-2.2.2-.6.5-1 .9-1.4.4-.4.8-.7 1.4-.9.4-.2 1-.4 2.2-.4C8.4 2.2 8.8 2.2 12 2.2zm0 1.8c-3.1 0-3.5 0-4.8.1-1.1.1-1.5.2-1.9.3-.5.2-.8.4-1.1.7-.3.3-.5.6-.7 1.1-.1.4-.3.8-.3 1.9-.1 1.3-.1 1.6-.1 4.8s0 3.5.1 4.8c.1 1.1.2 1.5.3 1.9.2.5.4.8.7 1.1.3.3.6.5 1.1.7.4.1.8.3 1.9.3 1.3.1 1.6.1 4.8.1s3.5 0 4.8-.1c1.1-.1 1.5-.2 1.9-.3.5-.2.8-.4 1.1-.7.3-.3.5-.6.7-1.1.1-.4.3-.8.3-1.9.1-1.3.1-1.6.1-4.8s0-3.5-.1-4.8c-.1-1.1-.2-1.5-.3-1.9-.2-.5-.4-.8-.7-1.1-.3-.3-.6-.5-1.1-.7-.4-.1-.8-.3-1.9-.3-1.3-.1-1.6-.1-4.8-.1zm0 3.1a4.9 4.9 0 1 1 0 9.8 4.9 4.9 0 0 1 0-9.8zm0 1.8a3.1 3.1 0 1 0 0 6.2 3.1 3.1 0 0 0 0-6.2zm5.1-.9a1.1 1.1 0 1 1-2.2 0 1.1 1.1 0 0 1 2.2 0z' },
+  { label: 'Threads', path: 'M12.186 24h-.007c-3.581-.024-6.334-1.205-8.184-3.509C2.35 18.44 1.5 15.586 1.472 12.01v-.017c.03-3.579.879-6.43 2.525-8.482C5.845 1.205 8.6.024 12.18 0h.014c2.746.02 5.043.725 6.826 2.098 1.677 1.29 2.858 3.13 3.509 5.467l-2.04.569c-1.104-3.96-3.898-5.984-8.304-6.015-2.91.022-5.11.936-6.54 2.717C4.307 6.504 3.616 8.914 3.589 12c.027 3.086.718 5.496 2.057 7.164 1.43 1.783 3.631 2.698 6.54 2.717 2.623-.02 4.358-.631 5.8-2.045 1.647-1.613 1.618-3.593 1.09-4.798-.31-.71-.873-1.3-1.634-1.75-.192 1.352-.622 2.446-1.284 3.272-.886 1.102-2.14 1.704-3.73 1.799-1.249.076-2.52-.26-3.614-1.005-1.14-.785-1.82-1.96-1.90-3.35-.08-1.387.453-2.66 1.493-3.581 1.02-.903 2.41-1.43 4.036-1.526 1.104-.066 2.133-.02 3.078.13-.128-.778-.385-1.4-.77-1.855-.533-.627-1.362-.946-2.46-.946h-.029c-.88.006-1.66.284-2.31.823-.61.5-1.03 1.17-1.24 1.93l-2.03-.58c.29-1.07.9-2.02 1.78-2.76.92-.77 2.09-1.21 3.36-1.24h.04c1.56.01 2.76.49 3.57 1.43.72.84 1.14 2.02 1.25 3.51.19.09.38.18.56.28 1.64.86 2.84 2.05 3.44 3.42.78 1.79.86 4.73-1.25 6.8-1.72 1.68-3.88 2.47-6.99 2.49zm-1.39-8.44c.08 0 .16 0 .24-.003.77-.04 1.38-.31 1.87-.82.58-.61.93-1.48 1.07-2.64-.77-.17-1.6-.25-2.47-.2-1.17.07-2.13.42-2.72.99-.47.45-.68 1.02-.62 1.64.06.69.42 1.28 1 1.61.51.29 1.11.42 1.63.42z' },
+  { label: 'X (Twitter)', path: 'M18.9 2.3h3.2l-7 8 8.2 11.4h-6.4l-5-6.9-5.8 6.9H3l7.5-8.6L2.6 2.3h6.6l4.6 6.3 5.1-6.3zm-1.1 17.3h1.8L7.2 4.1H5.3l12.5 15.5z' },
+  { label: 'LinkedIn', path: 'M4.98 3.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5zM3 9h4v12H3V9zm6 0h3.8v1.7h.1c.5-1 1.8-2 3.7-2 4 0 4.7 2.6 4.7 6V21h-4v-5.6c0-1.3 0-3-1.9-3s-2.1 1.4-2.1 2.9V21H9V9z' }
+];
 
-  let totalsHtml = '';
-  if (inv.subtotal && inv.subtotal !== inv.total) {
-    totalsHtml += `<div class="line"><span>সাবটোটাল:</span><span>৳${toBnNum(safeNum(inv.subtotal))}</span></div>`;
-    totalsHtml += `<div class="line discount"><span>ডিসকাউন্ট:</span><span>-৳${toBnNum(safeNum(inv.discount))}</span></div>`;
-  }
-  if (safeNum(inv.mergedDueTotal) > 0.001) {
-    totalsHtml += `<div class="line"><span>মূল বিল:</span><span>৳${toBnNum(safeNum(inv.total))}</span></div>`;
-    totalsHtml += `<div class="line"><span>পূর্বের বাকি:</span><span>৳${toBnNum(safeNum(inv.mergedDueTotal))}</span></div>`;
-  }
+// A5 (148×210mm), চারপাশে ৮মিমি মার্জিন → ছাপার জায়গা ১৩২×১৯৪মিমি
+const PRINT_LAYOUT = {
+  contentHeightMm: 194,
+  fixedOverheadMm: 100, // হেডার + ইনভয়েস মেটা + টেবিল হেডার + ফুটার
+  safetyMm: 4,
+  pageIndicatorMm: 3,
+  totalsBaseMm: 10,
+  totalsLineMm: 4.8,
+  rowBaseMm: 6.6,
+  rowExtraLineMm: 4.0,
+  charsPerLine: 26
+};
 
-  const logoHtml = biz.logo ? `
-<div class="print-logo-wrap">
-  <img src="${biz.logo}" alt="Logo" class="print-logo-img">
-</div>
-  ` : '';
+function getPrintSocialHandle() {
+  const fb = (BUSINESS.social && BUSINESS.social.facebook && BUSINESS.social.facebook.handle) || 'teamabccom';
+  return String(fb).replace(/^@/, '');
+}
 
+function buildPrintSocialIconsHTML() {
+  return PRINT_SOCIAL_ICONS.map(icon =>
+    `<span class="print-social-icon" role="img" aria-label="${icon.label}" title="${icon.label}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${icon.path}"/></svg></span>`
+  ).join('');
+}
+
+function buildPrintHeaderHTML(biz) {
+  const info = biz || getBusinessInfo();
+  const logoSrc = getBrandLogoUrl(info);
   return `
 <div class="print-header">
-  ${logoHtml}
-  <div class="biz-name">${biz.logo ? '' : em('🖥️', '>>')} ${escapeHtml(biz.name)}</div>
-  <div class="biz-tag">${escapeHtml(biz.tagline)}</div>
-  <div class="biz-addr">${em('📍', '>>')} ${escapeHtml(biz.address)}</div>
-  <div class="biz-addr">${em('📞', '>>')} ${escapeHtml(biz.phone)} ${biz.website ? `| ${em('🌐', '>>')} ${escapeHtml(biz.website)}` : ''}</div>
-  ${biz.services ? `<div class="biz-services">✦ ${escapeHtml(biz.services)} ✦</div>` : ''}
-</div>
+  <div class="print-logo-wrap">
+    <img src="${escapeHtml(logoSrc)}" alt="${escapeHtml(info.name || 'ABC COMPUTER')} logo" class="print-logo-img">
+  </div>
+  <div class="biz-name">${escapeHtml(info.name)}</div>
+  <div class="biz-tag">${escapeHtml(info.tagline)}</div>
+  <div class="biz-addr">${em('📍', '>>')} ${escapeHtml(info.address)}</div>
+  <div class="biz-addr">${em('📞', '>>')} ${escapeHtml(info.phone)} ${info.website ? `| ${em('🌐', '>>')} ${escapeHtml(info.website)}` : ''}</div>
+  ${info.services ? `<div class="biz-services">✦ ${escapeHtml(info.services)} ✦</div>` : ''}
+</div>`;
+}
 
-<div class="print-inv-no">ইনভয়েস নং: ${inv.invoiceNo || 'N/A'}</div>
+function buildPrintFooterHTML(isSmallBill) {
+  return `
+<div class="print-footer">
+  <div class="thanks">${em('🙏', '>>')} আমাদের সেবার জন্য ধন্যবাদ!</div>
+  <div class="print-footer-content ${isSmallBill ? 'small-bill' : 'large-bill'}">
+    <div class="print-social-label">${em('📲', '>>')} আমাদের সাথে যুক্ত থাকুন</div>
+    <div class="print-social-icons">${buildPrintSocialIconsHTML()}</div>
+    <div class="print-social-handle">@${escapeHtml(getPrintSocialHandle())}</div>
+    <div class="print-qr-block">
+      <div class="review-line">${em('⭐', '>>')} স্ক্যান করে রিভিউ দিন</div>
+      <img src="QR.PNG" class="print-qr-img ${isSmallBill ? 'large' : ''}" alt="QR Code">
+    </div>
+  </div>
+  <div class="print-computer-gen">এটি একটি কম্পিউটার জেনারেটেড ইনভয়েস</div>
+</div>`;
+}
 
+function estimatePrintRowHeight(item) {
+  const name = String(item && item.name ? item.name : '');
+  const lines = Math.max(1, Math.ceil(name.length / PRINT_LAYOUT.charsPerLine));
+  return PRINT_LAYOUT.rowBaseMm + (lines - 1) * PRINT_LAYOUT.rowExtraLineMm;
+}
+
+// এক পৃষ্ঠায় না আটালে আইটেমগুলোকে পৃষ্ঠায় ভাগ করা হয়; সিরিয়াল নম্বর পুরো তালিকার ক্রমেই থাকে
+function paginatePrintItems(items, totalsReserveMm) {
+  const list = Array.isArray(items) ? items : [];
+  const entries = list.map((item, index) => ({ item, index, height: estimatePrintRowHeight(item) }));
+  const baseCapacity = PRINT_LAYOUT.contentHeightMm - PRINT_LAYOUT.fixedOverheadMm - PRINT_LAYOUT.safetyMm;
+  const totalsReserve = Math.max(0, safeNum(totalsReserveMm));
+  if (!entries.length) return [[]];
+  const totalHeight = entries.reduce((sum, entry) => sum + entry.height, 0);
+  if (totalHeight <= baseCapacity - totalsReserve) return [entries];
+
+  const capacity = Math.max(PRINT_LAYOUT.rowBaseMm, baseCapacity - PRINT_LAYOUT.pageIndicatorMm - totalsReserve);
+  const pages = [];
+  let current = [];
+  let used = 0;
+  entries.forEach(entry => {
+    if (current.length && used + entry.height > capacity) {
+      pages.push(current);
+      current = [];
+      used = 0;
+    }
+    current.push(entry);
+    used += entry.height;
+  });
+  if (current.length) pages.push(current);
+  return pages;
+}
+
+function generatePrintHTML(inv) {
+  const biz = getBusinessInfo();
+  const items = Array.isArray(inv.items) ? inv.items : [];
+  const isSmallBill = items.length <= 4;
+
+  const totalLines = [];
+  if (inv.subtotal && inv.subtotal !== inv.total) {
+    totalLines.push(`<div class="line"><span>সাবটোটাল:</span><span>৳${toBnNum(safeNum(inv.subtotal))}</span></div>`);
+    totalLines.push(`<div class="line discount"><span>ডিসকাউন্ট:</span><span>-৳${toBnNum(safeNum(inv.discount))}</span></div>`);
+  }
+  if (safeNum(inv.mergedDueTotal) > 0.001) {
+    totalLines.push(`<div class="line"><span>মূল বিল:</span><span>৳${toBnNum(safeNum(inv.total))}</span></div>`);
+    totalLines.push(`<div class="line"><span>পূর্বের বাকি:</span><span>৳${toBnNum(safeNum(inv.mergedDueTotal))}</span></div>`);
+  }
+  const totalsHtml = totalLines.join('');
+  const totalsReserve = PRINT_LAYOUT.totalsBaseMm + totalLines.length * PRINT_LAYOUT.totalsLineMm;
+  const pages = paginatePrintItems(items, totalsReserve);
+  const totalPages = pages.length;
+  const headerHtml = buildPrintHeaderHTML(biz);
+  const footerHtml = buildPrintFooterHTML(isSmallBill);
+  const metaHtml = (pageIndex) => `
+<div class="print-inv-no">ইনভয়েস নং: ${escapeHtml(inv.invoiceNo || 'N/A')}</div>
+${totalPages > 1 ? `<div class="print-page-indicator">পৃষ্ঠা ${toBnNum(pageIndex + 1)} / ${toBnNum(totalPages)}</div>` : ''}
 <div class="print-meta">
   <div><span>তারিখ:</span> ${formatDate(inv.date)}</div>
   <div><span>সময়:</span> ${formatTime(inv.date)}</div>
 </div>
 <div class="print-meta" style="margin-top:-4px;">
-  <div><span>কাস্টমার:</span> ${inv.customer}</div>
-  ${inv.phone ? `<div><span>ফোন:</span> ${inv.phone}</div>` : ''}
-</div>
+  <div><span>কাস্টমার:</span> ${escapeHtml(inv.customer || '')}</div>
+  ${inv.phone ? `<div><span>ফোন:</span> ${escapeHtml(inv.phone)}</div>` : ''}
+</div>`;
+
+  return pages.map((entries, pageIndex) => {
+    const isLast = pageIndex === totalPages - 1;
+    const rowsHtml = entries.map(entry => {
+      const item = entry.item || {};
+      return `
+<tr class="print-item-row">
+  <td class="text-center">${toBnNum(entry.index + 1)}</td>
+  <td>${escapeHtml(item.name || '')}</td>
+  <td class="text-center">${toBnNum(safeNum(item.qty))}</td>
+  <td class="text-right">৳${toBnNum(safeNum(item.price))}</td>
+  <td class="text-right">৳${toBnNum(safeNum(item.total))}</td>
+</tr>`;
+    }).join('');
+
+    return `
+<div class="print-page">
+${headerHtml}
+${metaHtml(pageIndex)}
 
 <table class="print-table">
   <thead>
@@ -1358,36 +1460,17 @@ function generatePrintHTML(inv) {
     </tr>
   </thead>
   <tbody>
-    ${itemsHtml}
+    ${rowsHtml}
   </tbody>
 </table>
-
+${isLast ? `
 <div class="print-totals">
   ${totalsHtml}
   <div class="final-total">সর্বমোট: ৳${toBnNum(invoicePayableTotal(inv))}</div>
-</div>
-
-<div class="print-footer">
-  <div class="thanks">${em('🙏', '>>')} আমাদের সেবার জন্য ধন্যবাদ!</div>
-
-  <div class="print-footer-content ${isSmallBill ? 'small-bill' : 'large-bill'}">
-    <div class="print-social-text">
-      <div style="font-weight:700;margin-bottom:4px;">${em('📲', '>>')} আমাদের সাথে যুক্ত থাকুন:</div>
-      <div class="print-social-row">
-        <span>${em('▶️', '>>')} / ${BUSINESS.social.youtube.handle}</span>
-        <span>${em('📘', '>>')} / ${BUSINESS.social.facebook.handle}</span>
-        <span>${em('🎵', '>>')} / ${BUSINESS.social.tiktok.handle}</span>
-        <span>${em('📸', '>>')} / ${BUSINESS.social.instagram.handle}</span>
-      </div>
-      <div class="review-line">${em('⭐', '>>')} স্ক্যান করে রিভিউ দিন</div>
-    </div>
-
-    <img src="QR.PNG" class="print-qr-img ${isSmallBill ? 'large' : ''}" alt="QR Code">
-  </div>
-
-  <div class="print-computer-gen">এটি একটি কম্পিউটার জেনারেটেড ইনভয়েস</div>
-</div>
-  `;
+</div>` : ''}
+${footerHtml}
+</div>`;
+  }).join('');
 }
 
 function runPrint(buildHtml, inv, callerName) {
@@ -1412,9 +1495,8 @@ function runPrint(buildHtml, inv, callerName) {
       try { window.print(); } catch (err) { console.error(callerName + ': window.print() failed', err); }
       finally { hideToast(); }
     };
-    const qrImage = printArea.querySelector('.print-qr-img');
-    const logoImage = printArea.querySelector('.print-logo-img');
-    const pendingImgs = [qrImage, logoImage].filter(img => img && !img.complete);
+    const printImages = [...printArea.querySelectorAll('.print-qr-img, .print-logo-img')];
+    const pendingImgs = printImages.filter(img => img && !img.complete);
     if (pendingImgs.length > 0) {
       let done = 0;
       const onDone = () => {
@@ -1981,11 +2063,11 @@ function viewInvoice(id) {
   <div style="font-size:22px;font-weight:700;color:var(--primary);letter-spacing:1px;">${inv.invoiceNo || 'N/A'}</div>
 </div>
 <div style="background:var(--gray-50);padding:15px;border-radius:10px;">
-  ${biz.logo ? `
+  ${`
     <div style="text-align:center;margin-bottom:8px;">
-      <img src="${biz.logo}" alt="Logo" style="max-height:45px;max-width:140px;object-fit:contain;display:inline-block;">
+      <img src="${escapeHtml(getBrandLogoUrl(biz))}" alt="Logo" style="max-height:45px;max-width:140px;object-fit:contain;display:inline-block;">
     </div>
-  ` : ''}
+  `}
   <div style="text-align:center;font-weight:700;color:var(--dark);font-size:16px;">${escapeHtml(biz.name)}</div>
   <div style="text-align:center;font-size:11px;color:var(--gray-500);margin-bottom:10px;">${escapeHtml(biz.address)} • ${escapeHtml(biz.phone)}</div>
   <h3 style="color:var(--dark);margin-top:10px;">👤 ${escapeHtml(inv.customer)}</h3>
