@@ -7,6 +7,8 @@ let partnerMemberSyncRunning = false;
 let partnerDetailState = { uid: '', date: '' };
 let partnerLedgerTxns = [];
 let partnerHistoryTxns = [];
+let partnerActiveView = 'sales';
+let partnerDueGroups = [];
 
 function refreshPartnerSaleCatalog() {
   const container = document.getElementById('partnerItemsContainer');
@@ -312,7 +314,16 @@ function renderPartnerDashboard() {
   const historyDateInput = document.getElementById('partnerHistoryDate');
   if (historyDateInput && !historyDateInput.value) historyDateInput.value = localDateKey();
   const selectedHistoryDay = historyDateInput && historyDateInput.value;
-  const historySales = partnerSales.filter(sale => !selectedHistoryDay || localDateKey(sale.date) === selectedHistoryDay);
+  const partnerSearchInput = document.getElementById('partnerSearchFilter');
+  const partnerSearch = (partnerSearchInput ? partnerSearchInput.value : '').trim().toLowerCase();
+  const historySales = partnerSales.filter(sale => {
+    if (selectedHistoryDay && localDateKey(sale.date) !== selectedHistoryDay) return false;
+    if (!partnerSearch) return true;
+    const customer = String(sale.customer || '').toLowerCase();
+    const phone = String(sale.phone || '');
+    const invoiceNo = String(sale.invoiceNo || '').toLowerCase();
+    return customer.includes(partnerSearch) || phone.includes(partnerSearch) || invoiceNo.includes(partnerSearch);
+  });
   const historyExpenses = partnerExpenses.filter(expense =>
     !selectedHistoryDay || localDateKey(expense.date) === selectedHistoryDay);
 
@@ -325,7 +336,7 @@ function renderPartnerDashboard() {
       ? '<div class="invoice-list partner-history-list">' + partnerHistoryTxns.map((txn, index) =>
         buildPartnerTxnRowHtml(txn, index, 'openPartnerHistoryTxn',
           `<span class="partner-inv-tag">আমার অংশ ${formatMoney(txn.partnerShare)}</span>`,
-          'sendPartnerHistoryTxnWhatsApp')).join('') + '</div>'
+          'sendPartnerHistoryTxnWhatsApp', 'printPartnerHistoryTxn')).join('') + '</div>'
       : '<div class="empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
   }
   const expenseList = document.getElementById('partnerExpensesHistory');
@@ -335,6 +346,197 @@ function renderPartnerDashboard() {
         <div>${formatDate(expense.date)} · ${settledExpenses.has(expense.docId) ? 'হিসাবে যুক্ত' : 'হস্তান্তর বাকি'}</div>
       </div>`).join('') : '<div class="empty">এই তারিখে কোনো খরচের রেকর্ড নেই</div>';
   }
+  renderPartnerDueList();
+  renderPartnerCustomerList();
+  applyPartnerView();
+}
+
+function applyPartnerView() {
+  const views = {
+    sales: document.getElementById('partnerSalesMainView'),
+    due: document.getElementById('partnerDueView'),
+    customers: document.getElementById('partnerCustomersView')
+  };
+  Object.keys(views).forEach(key => {
+    if (views[key]) views[key].hidden = partnerActiveView !== key;
+  });
+  document.querySelectorAll('[data-partner-view]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.partnerView === partnerActiveView);
+  });
+}
+
+function switchPartnerView(view) {
+  partnerActiveView = view === 'due' ? 'due' : (view === 'customers' ? 'customers' : 'sales');
+  applyPartnerView();
+  if (partnerActiveView === 'due') renderPartnerDueList();
+  if (partnerActiveView === 'customers') renderPartnerCustomerList();
+}
+
+function partnerSaleDueAmount(sale) {
+  if (!sale) return 0;
+  if (sale.dueAmount !== undefined && sale.dueAmount !== null && sale.dueAmount !== '') {
+    return Math.max(0, Number(safeNum(sale.dueAmount).toFixed(2)));
+  }
+  return (sale.paymentType === 'due' || sale.paymentStatus === 'due')
+    ? Math.max(0, Number(safeNum(sale.total).toFixed(2))) : 0;
+}
+
+function getPartnerDueGroups() {
+  const map = new Map();
+  (Array.isArray(partnerSales) ? partnerSales : []).forEach(sale => {
+    const due = partnerSaleDueAmount(sale);
+    if (due <= 0.001) return;
+    const name = String(sale.customer || '').trim();
+    const phone = String(sale.phone || '').trim();
+    const phoneKey = normalizeCustomerPhone(phone);
+    const nameKey = name.toLowerCase();
+    const key = phoneKey ? 'p:' + phoneKey : (nameKey ? 'n:' + nameKey : '');
+    if (!key) return;
+    let group = map.get(key);
+    if (!group) {
+      group = { key, name: '', phone: '', latestDate: '', invoices: [], totalDue: 0 };
+      map.set(key, group);
+    }
+    if (!group.phone && phone) group.phone = phoneKey || phone;
+    if (name && (!group.name || String(sale.date || '') >= String(group.latestDate || ''))) {
+      group.name = name;
+      group.latestDate = sale.date || '';
+    }
+    group.invoices.push({
+      id: sale.docId || sale.id || sale.invoiceNo || '',
+      invoiceNo: sale.invoiceNo || 'N/A',
+      customer: name,
+      phone,
+      date: sale.date || '',
+      total: safeNum(sale.total),
+      dueAmount: due,
+      paymentType: 'due',
+      paymentStatus: 'due'
+    });
+    group.totalDue += due;
+  });
+  return [...map.values()].map(group => {
+    group.invoices.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+    group.totalDue = Number(group.totalDue.toFixed(2));
+    group.count = group.invoices.length;
+    group.oldestDate = group.invoices.length ? group.invoices[0].date : '';
+    group.newestDate = group.invoices.length ? group.invoices[group.invoices.length - 1].date : '';
+    return group;
+  }).sort((a, b) => String(b.newestDate || '').localeCompare(String(a.newestDate || ''))
+    || b.totalDue - a.totalDue
+    || String(a.name || '').localeCompare(String(b.name || '')));
+}
+
+function renderPartnerDueList() {
+  const wrap = document.getElementById('partnerDueList');
+  if (!wrap) return;
+  partnerDueGroups = getPartnerDueGroups();
+  const total = partnerDueGroups.reduce((sum, group) => sum + group.totalDue, 0);
+  const totalEl = document.getElementById('partnerDueListTotal');
+  const countEl = document.getElementById('partnerDueListCount');
+  if (totalEl) totalEl.textContent = formatMoney(total);
+  if (countEl) countEl.textContent = toBnNum(partnerDueGroups.length) + ' জন';
+  if (!partnerDueGroups.length) {
+    wrap.innerHTML = '<div class="empty"><div class="icon">✅</div><div>এই মুহূর্তে কোনো বাকি নেই</div></div>';
+    return;
+  }
+  wrap.innerHTML = partnerDueGroups.map((group, index) => {
+    const dateRange = group.oldestDate && group.newestDate && formatDate(group.oldestDate) !== formatDate(group.newestDate)
+      ? formatDate(group.oldestDate) + ' – ' + formatDate(group.newestDate)
+      : formatDate(group.newestDate || group.oldestDate);
+    const breakdown = group.invoices
+      .map(inv => `${formatDueDayLabel(inv.date)}: ${formatMoney(inv.dueAmount)}`)
+      .join(' + ');
+    return `<div class="due-item due-group">
+  <div class="due-item-top">
+    <div>
+      <div class="due-customer">👤 ${escapeHtml(group.name || 'নামহীন কাস্টমার')}</div>
+      <div class="due-meta">${group.phone ? '📱 ' + escapeHtml(group.phone) + ' • ' : ''}🧾 ${toBnNum(group.count)}টি বাকি বিল</div>
+    </div>
+    <div class="due-amount">বাকি ${formatMoney(group.totalDue)}</div>
+  </div>
+  <div class="due-meta">📅 ${dateRange}</div>
+  <div class="due-breakdown">${breakdown} = ${formatMoney(group.totalDue)}</div>
+  <div class="due-actions">
+    <button type="button" class="due-wa" onclick="sendPartnerDueReminder(${index})">📱 WhatsApp রিমাইন্ডার</button>
+  </div>
+</div>`;
+  }).join('');
+}
+
+function sendPartnerDueReminder(index) {
+  const group = partnerDueGroups[Number(index)];
+  if (!group) return showToast('বাকির হিসাব পাওয়া যায়নি', 'error');
+  const list = group.invoices.filter(inv => safeNum(inv.dueAmount) > 0.001);
+  if (!list.length) return showToast('এই কাস্টমারের কোনো বাকি নেই', 'error');
+  try {
+    // অ্যাডমিনের একই বাকি-রিমাইন্ডার বিল্ডার ও টেমপ্লেট
+    openWhatsAppMessage(group.phone, buildGroupDueReminderMessage({ ...group, invoices: list }));
+  } catch (err) {
+    console.error('sendPartnerDueReminder error:', err);
+    showToast('WhatsApp খোলা যায়নি', 'error');
+  }
+}
+
+function getPartnerCustomerGroups() {
+  const map = new Map();
+  (Array.isArray(partnerSales) ? partnerSales : []).forEach(sale => {
+    const name = String(sale.customer || '').trim();
+    const phone = String(sale.phone || '').trim();
+    const phoneKey = normalizeCustomerPhone(phone);
+    const nameKey = name.toLowerCase();
+    const key = phoneKey ? 'p:' + phoneKey : (nameKey ? 'n:' + nameKey : '');
+    if (!key) return;
+    let group = map.get(key);
+    if (!group) {
+      group = { key, name: '', phone: '', lastDate: '', invoiceCount: 0, totalSales: 0, totalDue: 0 };
+      map.set(key, group);
+    }
+    if (!group.phone && phone) group.phone = phoneKey || phone;
+    if (name && String(sale.date || '') >= String(group.lastDate || '')) {
+      group.name = name;
+      group.lastDate = sale.date || '';
+    } else if (name && !group.name) {
+      group.name = name;
+    }
+    group.invoiceCount += 1;
+    group.totalSales += safeNum(sale.total);
+    group.totalDue += partnerSaleDueAmount(sale);
+  });
+  return [...map.values()].map(group => ({
+    ...group,
+    totalSales: Number(group.totalSales.toFixed(2)),
+    totalDue: Number(group.totalDue.toFixed(2))
+  })).sort((a, b) => b.totalDue - a.totalDue
+    || String(b.lastDate || '').localeCompare(String(a.lastDate || ''))
+    || String(a.name || '').localeCompare(String(b.name || '')));
+}
+
+function renderPartnerCustomerList() {
+  const wrap = document.getElementById('partnerCustomerList');
+  if (!wrap) return;
+  const groups = getPartnerCustomerGroups();
+  const countEl = document.getElementById('partnerCustomerListCount');
+  const dueEl = document.getElementById('partnerCustomerListDue');
+  if (countEl) countEl.textContent = toBnNum(groups.length) + ' জন';
+  if (dueEl) dueEl.textContent = formatMoney(groups.reduce((sum, group) => sum + group.totalDue, 0));
+  if (!groups.length) {
+    wrap.innerHTML = '<div class="empty"><div class="icon">👥</div><div>কোনো কাস্টমার নেই</div></div>';
+    return;
+  }
+  wrap.innerHTML = groups.map(group => `
+<div class="customer-item${group.totalDue > 0.001 ? ' has-due' : ''}">
+  <div class="customer-item-top">
+    <div>
+      <div class="due-customer">👤 ${escapeHtml(group.name || 'নামহীন কাস্টমার')}</div>
+      <div class="due-meta">${group.phone ? '📱 ' + escapeHtml(group.phone) + ' • ' : ''}${toBnNum(group.invoiceCount)}টি ইনভয়েস</div>
+    </div>
+    ${group.totalDue > 0.001
+      ? `<div class="due-amount">বাকি ${formatMoney(group.totalDue)}</div>`
+      : '<div class="customer-paid-tag">✅ বাকি নেই</div>'}
+  </div>
+  <div class="due-meta">মোট বিক্রয় ${formatMoney(group.totalSales)}</div>
+</div>`).join('');
 }
 
 function savePartnerSale(event) {
@@ -747,8 +949,12 @@ function computePartnerRecordData(member, selectedDate) {
 }
 
 // ইনভয়েস-লিস্টের মতো এক সারি — ক্লিক করলে পপআপ মডালে আইটেমওয়ারি বিবরণ খোলে
-function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '', waFnName = '') {
+function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '', waFnName = '', printFnName = '') {
   const waCall = waFnName ? `${waFnName}(${index})` : '';
+  const printCall = printFnName ? `${printFnName}(${index})` : '';
+  const actions = [];
+  if (waCall) actions.push(`<button type="button" style="background:#25d366;color:white;" onclick="event.stopPropagation();${waCall}">📱 WhatsApp</button>`);
+  if (printCall) actions.push(`<button type="button" style="background:#3b82f6;color:white;" onclick="event.stopPropagation();${printCall}">🖨️ প্রিন্ট</button>`);
   return `<div class="invoice-item partner-ledger-row" role="button" tabindex="0" onclick="${openFnName}(${index})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();${openFnName}(${index});}">
     <div class="top">
       <div class="partner-ledger-row-main">
@@ -763,8 +969,8 @@ function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '', waFnName 
       <span class="partner-inv-tag ${txn.settled ? 'settled' : 'pending'}">${txn.handoverLabel}</span>
       ${extraTag}
     </div>
-    ${waCall ? `<div class="actions" onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">
-      <button type="button" style="background:#25d366;color:white;" onclick="event.stopPropagation();${waCall}">📱 WhatsApp</button>
+    ${actions.length ? `<div class="actions" onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">
+      ${actions.join('\n      ')}
     </div>` : ''}
   </div>`;
 }
@@ -798,6 +1004,8 @@ function buildPartnerWhatsAppInvoice(txn) {
     customer: txn.customer || '',
     phone: txn.phone || '',
     items, subtotal, discount, total, dueAmount,
+    date: txn.date || '',
+    mergedDueTotal: 0,
     paymentType: isDue ? 'due' : 'cash',
     paymentStatus: isDue ? 'due' : 'paid'
   };
@@ -825,6 +1033,38 @@ function sendPartnerLedgerTxnWhatsApp(index) {
 
 function sendActivePartnerTxnWhatsApp() {
   sendPartnerTxnWhatsApp(activePartnerTxnWhatsApp);
+}
+
+// অ্যাডমিনের হুবহু A5 প্রিন্ট পাইপলাইন (SVG লোগো, দুই রঙের থিম, সোশ্যাল, QR, মাল্টি-পেজ)
+function buildPartnerPrintInvoice(txn) {
+  const inv = buildPartnerWhatsAppInvoice(txn);
+  if (!inv) return null;
+  inv.date = (txn && txn.date) || new Date().toISOString();
+  inv.mergedDueTotal = 0;
+  return inv;
+}
+
+function printPartnerTxn(txn) {
+  const inv = buildPartnerPrintInvoice(txn);
+  if (!inv) return showToast('ইনভয়েসের তথ্য পাওয়া যায়নি।', 'error');
+  try {
+    runPrint(i => generatePrintHTML(i), inv, 'printPartnerTxn');
+  } catch (err) {
+    console.error('printPartnerTxn error:', err);
+    showToast('প্রিন্ট করা যায়নি', 'error');
+  }
+}
+
+function printPartnerHistoryTxn(index) {
+  printPartnerTxn(partnerHistoryTxns[Number(index)]);
+}
+
+function printPartnerLedgerTxn(index) {
+  printPartnerTxn(partnerLedgerTxns[Number(index)]);
+}
+
+function printActivePartnerTxn() {
+  printPartnerTxn(activePartnerTxnWhatsApp);
 }
 
 function buildPartnerWhatsAppInvoiceFromSale(sale) {
@@ -924,7 +1164,7 @@ function renderPartnerLedgerResult() {
   const data = computePartnerRecordData(member, partnerDetailState.date);
   partnerLedgerTxns = data.dateTransactions;
   const txnRows = partnerLedgerTxns.length
-    ? partnerLedgerTxns.map((txn, index) => buildPartnerTxnRowHtml(txn, index, 'openPartnerTxnModal', '', 'sendPartnerLedgerTxnWhatsApp')).join('')
+    ? partnerLedgerTxns.map((txn, index) => buildPartnerTxnRowHtml(txn, index, 'openPartnerTxnModal', '', 'sendPartnerLedgerTxnWhatsApp', 'printPartnerLedgerTxn')).join('')
     : '<div class="partner-ledger-empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
   result.innerHTML = `<div class="partner-ledger-date-label">📅 ${formatDate(partnerDetailState.date)}-এর হিসাব</div>
     <div class="partner-ledger-txlist">${txnRows}</div>

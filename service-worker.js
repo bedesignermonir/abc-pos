@@ -1,4 +1,4 @@
-const CACHE_NAME = 'abc-computer-pos-v25-pwa';
+const CACHE_NAME = 'abc-computer-pos-v26-pwa';
 const ICON_VER = '?v=20261105c';
 const APP_SHELL = [
   './',

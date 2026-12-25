@@ -1530,7 +1530,7 @@ function runPrint(buildHtml, inv, callerName) {
 }
 
 function printInvoice(id) {
-  const inv = invoices.find(i => String(i.id) === String(id));
+  const inv = findInvoiceForWhatsApp(id);
   if (!inv) return showToast('ইনভয়েস খুঁজে পাওয়া যায়নি', 'error');
   runPrint(i => generatePrintHTML(i), inv, 'printInvoice');
 }

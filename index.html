@@ -1449,6 +1449,23 @@
       margin-bottom: 0;
     }
 
+    .partner-view-switch {
+      margin-top: 4px;
+    }
+
+    .partner-view-switch .svs-btn {
+      min-width: 130px;
+    }
+
+    .partner-invoice-filters input[type="date"] {
+      flex: 0 0 auto;
+      min-width: 150px;
+    }
+
+    .partner-customer-list .customer-item {
+      cursor: default;
+    }
+
     /* লেনদেনের পপআপ মডাল — বামে আইটেম/লেবেল, ডানে অঙ্ক */
     #partnerTxnModal {
       z-index: 1100;
@@ -3924,8 +3941,15 @@
         padding: 0;
       }
 
-      .app-nav {
+      .app-nav,
+      #partnerPanel,
+      .tab-panel {
         display: none !important;
+      }
+
+      #printArea.print-area {
+        display: block !important;
+        visibility: visible !important;
       }
     }
   </style>
@@ -4028,9 +4052,20 @@
               style="font-size:11px;color:var(--gray-500);margin-top:4px;">বিক্রি ৳০ − আমার অংশ ৳০ − খরচ ৳০</div>
           </div>
         </div>
-        <div class="role-panel">
-          <h3>নতুন বিক্রি</h3>
-          <form id="partnerSaleForm" class="role-form" onsubmit="savePartnerSale(event)">
+        <div class="sales-view-switch partner-view-switch" role="group" aria-label="পার্টনার বিক্রয় ভিউ">
+          <button type="button" class="svs-btn active" data-partner-view="sales" onclick="switchPartnerView('sales')">🧾 বিক্রয় ও ইনভয়েস</button>
+          <button type="button" class="svs-btn" data-partner-view="due" onclick="switchPartnerView('due')">📒 বাকির তালিকা</button>
+          <button type="button" class="svs-btn" data-partner-view="customers" onclick="switchPartnerView('customers')">👥 কাস্টমার তালিকা</button>
+        </div>
+        <div id="partnerSalesMainView">
+          <div class="main-grid">
+            <div>
+              <div class="card">
+                <div class="card-header">
+                  <div class="icon-box">🛒</div>
+                  <h2>নতুন বিল তৈরি করুন</h2>
+                </div>
+                <form id="partnerSaleForm" class="role-form" onsubmit="savePartnerSale(event)">
             <label>কাস্টমারের নাম<input id="partnerCustomer" required maxlength="120"></label>
             <label>ফোন নম্বর<input id="partnerPhone" maxlength="40"></label>
             <div class="payment-type-control" role="group" aria-label="পেমেন্টের ধরন">
@@ -4059,12 +4094,55 @@
               <div class="partner-sale-total"><span>সর্বমোট</span><strong id="partnerSaleGrandTotal">৳০</strong></div>
             </div>
             <button type="submit" class="partner-save-sale">বিক্রি সংরক্ষণ</button>
-          </form>
+                </form>
+              </div>
+            </div>
+            <div>
+              <div class="card">
+                <div class="card-header">
+                  <div class="icon-box">📋</div>
+                  <h2>ইনভয়েস তালিকা</h2>
+                </div>
+                <div class="filter-row partner-invoice-filters">
+                  <input type="text" id="partnerSearchFilter" placeholder="🔍 নাম/ফোন/ইনভয়েস নং দিয়ে খুঁজুন..."
+                    oninput="renderPartnerDashboard()">
+                  <input type="date" id="partnerHistoryDate" aria-label="তারিখ অনুযায়ী রেকর্ড"
+                    onchange="renderPartnerDashboard()">
+                </div>
+                <div id="partnerSalesHistory" class="role-list"></div>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="role-panel">
-          <label for="partnerHistoryDate">তারিখ অনুযায়ী রেকর্ড</label>
-          <input id="partnerHistoryDate" type="date" onchange="renderPartnerDashboard()">
-          <div id="partnerSalesHistory" class="role-list"></div>
+        <div id="partnerDueView" hidden>
+          <div class="card">
+            <div class="card-header">
+              <div class="icon-box">📒</div>
+              <h2>বাকির তালিকা</h2>
+            </div>
+            <div class="due-summary-row">
+              <span>মোট বাকি: <strong id="partnerDueListTotal">৳০</strong></span>
+              <span>বাকিদার: <strong id="partnerDueListCount">০ জন</strong></span>
+            </div>
+            <div id="partnerDueList">
+              <div class="empty">কোনো বাকি নেই</div>
+            </div>
+          </div>
+        </div>
+        <div id="partnerCustomersView" hidden>
+          <div class="card">
+            <div class="card-header">
+              <div class="icon-box">👥</div>
+              <h2>কাস্টমার তালিকা</h2>
+            </div>
+            <div class="due-summary-row" style="background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8;">
+              <span>মোট কাস্টমার: <strong id="partnerCustomerListCount">০ জন</strong></span>
+              <span>মোট বাকি: <strong id="partnerCustomerListDue">৳০</strong></span>
+            </div>
+            <div id="partnerCustomerList" class="partner-customer-list">
+              <div class="empty">কোনো কাস্টমার নেই</div>
+            </div>
+          </div>
         </div>
         <div class="role-panel">
           <h3>কাস্টম খরচ</h3>
@@ -4855,6 +4933,7 @@
       <div id="partnerTxnBody"></div>
       <div class="action-btns-3 partner-txn-actions" style="margin-top:15px;">
         <button type="button" class="btn btn-whatsapp" onclick="sendActivePartnerTxnWhatsApp()">📱 WhatsApp</button>
+        <button type="button" class="btn btn-print" onclick="printActivePartnerTxn()">🖨️ প্রিন্ট</button>
         <button type="button" class="btn btn-reset" onclick="closePartnerTxnModal()">বন্ধ</button>
       </div>
     </div>
@@ -4869,14 +4948,14 @@
     </div>
   </div>
 
-    <script src="./js/utils.js?v=20261225c"></script>
-  <script src="./js/firebase-service.js?v=20261225c"></script>
-  <script src="./js/auth.js?v=20261225c"></script>
-  <script src="./js/dashboard.js?v=20261225c"></script>
-  <script src="./js/pos.js?v=20261225c"></script>
-  <script src="./js/finance.js?v=20261225c"></script>
-  <script src="./js/partner.js?v=20261225c"></script>
-  <script src="./js/app.js?v=20261225c"></script>
+    <script src="./js/utils.js?v=20261225d"></script>
+  <script src="./js/firebase-service.js?v=20261225d"></script>
+  <script src="./js/auth.js?v=20261225d"></script>
+  <script src="./js/dashboard.js?v=20261225d"></script>
+  <script src="./js/pos.js?v=20261225d"></script>
+  <script src="./js/finance.js?v=20261225d"></script>
+  <script src="./js/partner.js?v=20261225d"></script>
+  <script src="./js/app.js?v=20261225d"></script>
 </body>
 
 </html>
