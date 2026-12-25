@@ -5,6 +5,8 @@
 
 let partnerMemberSyncRunning = false;
 let partnerDetailState = { uid: '', date: '' };
+let partnerLedgerTxns = [];
+let partnerHistoryTxns = [];
 
 function refreshPartnerSaleCatalog() {
   const container = document.getElementById('partnerItemsContainer');
@@ -316,13 +318,14 @@ function renderPartnerDashboard() {
 
   const salesList = document.getElementById('partnerSalesHistory');
   if (salesList) {
-    salesList.innerHTML = historySales.length ? historySales.map(sale => `
-      <div class="role-record">
-        <strong>${escapeHtml(sale.customer || 'কাস্টমার')}</strong> · ${formatMoney(sale.total)}
-        <div>${escapeHtml(sale.phone || 'ফোন নেই')} · ${formatDate(sale.date)}</div>
-        <div>${(sale.items || []).map(item => `${escapeHtml(item.name)} × ${toBnNum(item.qty)}`).join(', ')}</div>
-        <div>আমার অংশ ${formatMoney(calculatePartnerProfitShares(sale, partnerPercent).partnerShare)} · মালিকের অংশ ${formatMoney(calculatePartnerProfitShares(sale, partnerPercent).ownerShare)} · ${settledSales.has(sale.docId) ? 'হস্তান্তরিত' : 'হস্তান্তর বাকি'}</div>
-      </div>`).join('') : '<div class="empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
+    partnerHistoryTxns = historySales.map(sale => buildPartnerSaleTxn(sale, partnerPercent, {
+      settled: settledSales.has(sale.docId)
+    }));
+    salesList.innerHTML = partnerHistoryTxns.length
+      ? '<div class="invoice-list partner-history-list">' + partnerHistoryTxns.map((txn, index) =>
+        buildPartnerTxnRowHtml(txn, index, 'openPartnerHistoryTxn',
+          `<span class="partner-inv-tag">আমার অংশ ${formatMoney(txn.partnerShare)}</span>`)).join('') + '</div>'
+      : '<div class="empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
   }
   const expenseList = document.getElementById('partnerExpensesHistory');
   if (expenseList) {
@@ -636,6 +639,59 @@ function mergePartnerRecordsList(primary, fallback, uid, sourceIdKey) {
   return [...recordsById.values()];
 }
 
+// পার্টনার বিক্রি ও সেটেলড ইনভয়েসকে লেজার/মডালের জন্য একই রূপে সাজায়
+// (কোনো হিসাব বদলায় না — partnerShare/ownerShare আগের calculatePartnerProfitShares থেকেই আসে)
+function buildPartnerSaleTxn(sale, fallbackPercent = 40, meta = {}) {
+  const shares = calculatePartnerProfitShares(sale, fallbackPercent);
+  const savedPercent = sale.profitSharePercent !== undefined && sale.profitSharePercent !== null
+    ? sale.profitSharePercent
+    : fallbackPercent;
+  const sharePercent = Math.min(100, Math.max(0, safeNum(savedPercent)));
+  const items = (Array.isArray(sale.items) ? sale.items : []).map(item => {
+    const qty = Math.max(0, safeNum(item.qty));
+    const price = Math.max(0, safeNum(item.price));
+    const unitCost = Math.max(0, safeNum(item.costPrice));
+    return {
+      name: String(item.name === undefined || item.name === null ? '' : item.name),
+      qty, price,
+      total: Number((qty * price).toFixed(2)),
+      costTotal: Number((unitCost * qty).toFixed(2))
+    };
+  });
+  const itemSubtotal = Number(items.reduce((sum, item) => sum + item.total, 0).toFixed(2));
+  const total = Math.max(0, safeNum(sale.total));
+  const hasSubtotal = sale.subtotal !== undefined && sale.subtotal !== null && sale.subtotal !== '';
+  const subtotal = Number((hasSubtotal ? safeNum(sale.subtotal) : (items.length ? itemSubtotal : total + Math.max(0, safeNum(sale.discount)))).toFixed(2));
+  const hasDiscount = sale.discount !== undefined && sale.discount !== null && sale.discount !== '';
+  const discount = Number((hasDiscount ? Math.max(0, safeNum(sale.discount)) : Math.max(0, subtotal - total)).toFixed(2));
+  const hasCost = sale.costTotal !== undefined && sale.costTotal !== null && sale.costTotal !== '';
+  const costTotal = Number(Math.max(0, hasCost
+    ? safeNum(sale.costTotal)
+    : items.reduce((sum, item) => sum + item.costTotal, 0)).toFixed(2));
+  const hasNetProfit = sale.netProfit !== undefined && sale.netProfit !== null && sale.netProfit !== '';
+  const netProfit = Math.max(0, Number((hasNetProfit ? safeNum(sale.netProfit) : total - costTotal).toFixed(2)));
+  const rawDue = sale.dueAmount !== undefined && sale.dueAmount !== null && sale.dueAmount !== ''
+    ? safeNum(sale.dueAmount)
+    : (sale.paymentType === 'due' || sale.paymentStatus === 'due' ? total : 0);
+  const dueAmount = Math.max(0, Number(rawDue.toFixed(2)));
+  const isDue = dueAmount > 0.001 || sale.paymentType === 'due' || sale.paymentStatus === 'due';
+  const paymentLabel = isDue
+    ? 'বাকি ' + formatMoney(dueAmount > 0.001 ? dueAmount : total)
+    : 'নগদ';
+  const settled = Boolean(meta.settled);
+  return {
+    key: String(sale.docId || sale.id || sale.invoiceNo || [sale.date, sale.customer || ''].join('|')),
+    customer: sale.customer || '',
+    phone: sale.phone || '',
+    invoiceNo: sale.invoiceNo || '',
+    date: sale.date || '',
+    items, subtotal, discount, total, costTotal, netProfit,
+    sharePercent, partnerShare: shares.partnerShare, ownerShare: shares.ownerShare,
+    dueAmount, isDue, paymentLabel, settled,
+    handoverLabel: settled ? 'হস্তান্তরিত' : 'হস্তান্তর বাকি'
+  };
+}
+
 function computePartnerRecordData(member, selectedDate) {
   const dateKey = selectedDate || localDateKey();
   const sharePercent = Math.min(100, Math.max(0, safeNum(member.sharePercent ?? 40)));
@@ -676,20 +732,109 @@ function computePartnerRecordData(member, selectedDate) {
     memberDateUnsettledSales.reduce((sum, sale) =>
       sum + safeNum(sale.total) - calculatePartnerProfitShares(sale, sharePercent).partnerShare, 0)
     - memberDateUnsettledExpenses.reduce((sum, expense) => sum + safeNum(expense.amount), 0)).toFixed(2));
-  const dateDetails = memberDateSales.map(sale => `${escapeHtml(sale.customer || '')} (${escapeHtml(sale.phone || '')}): ${(sale.items || []).map(item => `${escapeHtml(item.name)} × ${toBnNum(item.qty)}`).join(', ')} · ${formatMoney(sale.total)} · ${sale.paymentType === 'due' ? 'বাকি ' + formatMoney(sale.dueAmount !== undefined ? sale.dueAmount : sale.total) : 'নগদ'}${settledSales.has(sale.docId) ? ' · হস্তান্তরিত' : ''}`).join('<br>');
+  const dateTransactions = memberDateSales.map(sale => buildPartnerSaleTxn(sale, sharePercent, {
+    settled: settledSales.has(sale.docId)
+  }));
 
   return {
     sales, expenses: expensesForPartner, settledSales, settledExpenses,
     unsettledSales, unsettledExpenses, allSalesAmount,
     partnerProfitEarned, partnerProfitPaid, partnerProfitDue, pending, itemCount,
     memberDateSales, memberDateTotal, memberDatePartnerShare, memberDateOwnerShare,
-    memberDateCustomerDue, memberDateHandoverDue, dateDetails
+    memberDateCustomerDue, memberDateHandoverDue, dateTransactions
   };
+}
+
+// ইনভয়েস-লিস্টের মতো এক সারি — ক্লিক করলে পপআপ মডালে আইটেমওয়ারি বিবরণ খোলে
+function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '') {
+  return `<button type="button" class="invoice-item partner-ledger-row" onclick="${openFnName}(${index})">
+    <div class="top">
+      <div class="partner-ledger-row-main">
+        <div class="inv-no">${escapeHtml(txn.invoiceNo || 'N/A')}</div>
+        <div class="customer" style="margin-top:4px;">👤 ${escapeHtml(txn.customer || 'কাস্টমার')}</div>
+      </div>
+      <div class="amount">${formatMoney(txn.total)}</div>
+    </div>
+    <div class="meta">${formatDate(txn.date)}${txn.date ? ' • ⏰ ' + formatTime(txn.date) : ''}${txn.phone ? ' • 📱 ' + escapeHtml(txn.phone) : ''}</div>
+    <div class="partner-inv-tags">
+      <span class="partner-inv-tag ${txn.isDue ? 'due' : 'paid'}">${txn.paymentLabel}</span>
+      <span class="partner-inv-tag ${txn.settled ? 'settled' : 'pending'}">${txn.handoverLabel}</span>
+      ${extraTag}
+    </div>
+  </button>`;
+}
+
+// বামে লেবেল/আইটেম, ডানে টাকার অঙ্ক — লম্বা তালিকাও পরিষ্কার থাকে
+function buildPartnerTxnModalHtml(txn) {
+  if (!txn) return '';
+  const itemsHtml = txn.items.length ? txn.items.map((item, index) => `
+    <div class="ptxn-row">
+      <div class="ptxn-label">
+        <span class="ptxn-serial">${toBnNum(index + 1)}.</span>
+        <span class="ptxn-name">${escapeHtml(item.name || 'আইটেম')} × ${toBnNum(item.qty)}${item.price > 0 ? `<small>প্রতি ${formatMoney(item.price)}</small>` : ''}</span>
+      </div>
+      <div class="ptxn-value">${formatMoney(item.total)}</div>
+    </div>`).join('')
+    : '<div class="ptxn-row"><span class="ptxn-label">কোনো আইটেম নেই</span><span class="ptxn-value">—</span></div>';
+  return `<div class="ptxn-head">
+      <div class="ptxn-head-main">
+        <strong>👤 ${escapeHtml(txn.customer || 'কাস্টমার')}</strong>
+        <span>${escapeHtml(txn.invoiceNo || 'N/A')} • 📅 ${formatDate(txn.date)}${txn.date ? ' • ⏰ ' + formatTime(txn.date) : ''}${txn.phone ? ' • 📱 ' + escapeHtml(txn.phone) : ''}</span>
+      </div>
+      <span class="ptxn-status ${txn.isDue ? 'due' : 'paid'}">${txn.paymentLabel}</span>
+    </div>
+    <div class="ptxn-section">
+      <div class="ptxn-section-title">আইটেম তালিকা</div>
+      <div class="ptxn-list">${itemsHtml}</div>
+    </div>
+    <div class="ptxn-section">
+      <div class="ptxn-list">
+        <div class="ptxn-row"><span class="ptxn-label">সাবটোটাল</span><span class="ptxn-value">${formatMoney(txn.subtotal)}</span></div>
+        <div class="ptxn-row ptxn-discount"><span class="ptxn-label">ডিসকাউন্ট</span><span class="ptxn-value">${txn.discount > 0 ? '-' + formatMoney(txn.discount) : formatMoney(0)}</span></div>
+        <div class="ptxn-row ptxn-grand"><span class="ptxn-label">সর্বমোট</span><span class="ptxn-value">${formatMoney(txn.total)}</span></div>
+        ${txn.dueAmount > 0.001 ? `<div class="ptxn-row ptxn-due"><span class="ptxn-label">বাকি (Due)</span><span class="ptxn-value">${formatMoney(txn.dueAmount)}</span></div>` : ''}
+      </div>
+    </div>
+    <div class="ptxn-section ptxn-fin">
+      <div class="ptxn-list">
+        <div class="ptxn-row"><span class="ptxn-label">মোট কস্ট</span><span class="ptxn-value">${formatMoney(txn.costTotal)}</span></div>
+        <div class="ptxn-row"><span class="ptxn-label">নিট লাভ</span><span class="ptxn-value">${formatMoney(txn.netProfit)}</span></div>
+        <div class="ptxn-row"><span class="ptxn-label">পার্টনারের অংশ (${toBnNum(txn.sharePercent)}%)</span><span class="ptxn-value ptxn-share">${formatMoney(txn.partnerShare)}</span></div>
+        <div class="ptxn-row"><span class="ptxn-label">মালিকের অংশ</span><span class="ptxn-value">${formatMoney(txn.ownerShare)}</span></div>
+        <div class="ptxn-row"><span class="ptxn-label">হস্তান্তর অবস্থা</span><span class="ptxn-value">${txn.handoverLabel}</span></div>
+      </div>
+    </div>`;
+}
+
+function openPartnerTxnModal(index) {
+  const txn = partnerLedgerTxns[Number(index)];
+  if (!txn) return showToast('লেনদেনের তথ্য পাওয়া যায়নি।', 'error');
+  const body = document.getElementById('partnerTxnBody');
+  if (!body) return;
+  body.innerHTML = buildPartnerTxnModalHtml(txn);
+  const modal = document.getElementById('partnerTxnModal');
+  if (modal) modal.classList.add('active');
+}
+
+function openPartnerHistoryTxn(index) {
+  const txn = partnerHistoryTxns[Number(index)];
+  if (!txn) return showToast('লেনদেনের তথ্য পাওয়া যায়নি।', 'error');
+  const body = document.getElementById('partnerTxnBody');
+  if (!body) return;
+  body.innerHTML = buildPartnerTxnModalHtml(txn);
+  const modal = document.getElementById('partnerTxnModal');
+  if (modal) modal.classList.add('active');
+}
+
+function closePartnerTxnModal() {
+  const modal = document.getElementById('partnerTxnModal');
+  if (modal) modal.classList.remove('active');
 }
 
 function renderPartnerLedgerResult() {
   const result = document.getElementById('partnerLedgerResult');
   if (!result) return;
+  partnerLedgerTxns = [];
   if (!partnerDetailState.uid || !partnerDetailState.date) {
     result.innerHTML = '';
     return;
@@ -700,15 +845,20 @@ function renderPartnerLedgerResult() {
     return;
   }
   const data = computePartnerRecordData(member, partnerDetailState.date);
+  partnerLedgerTxns = data.dateTransactions;
+  const txnRows = partnerLedgerTxns.length
+    ? partnerLedgerTxns.map((txn, index) => buildPartnerTxnRowHtml(txn, index, 'openPartnerTxnModal')).join('')
+    : '<div class="partner-ledger-empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
   result.innerHTML = `<div class="partner-ledger-date-label">📅 ${formatDate(partnerDetailState.date)}-এর হিসাব</div>
-    <div class="partner-ledger-metrics">
-      <div><span>মোট বিক্রি</span><strong>${formatMoney(data.memberDateTotal)}</strong></div>
-      <div><span>পার্টনারের লাভ</span><strong>${formatMoney(data.memberDatePartnerShare)}</strong></div>
-      <div><span>মালিকের অংশ</span><strong>${formatMoney(data.memberDateOwnerShare)}</strong></div>
-      <div><span>বাকি (Due)</span><strong>${formatMoney(data.memberDateCustomerDue)}</strong></div>
-      <div><span>হস্তান্তর বাকি</span><strong>${formatMoney(data.memberDateHandoverDue)}</strong></div>
-    </div>
-    <div class="partner-record-transactions">${data.dateDetails || 'এই তারিখে কোনো বিক্রির রেকর্ড নেই'}</div>`;
+    <div class="partner-ledger-txlist">${txnRows}</div>
+    <div class="partner-ledger-summary">
+      <div class="partner-ledger-sum-title">এই তারিখের সারসংক্ষেপ</div>
+      <div class="partner-ledger-sum-row"><span>মোট বিক্রি</span><strong>${formatMoney(data.memberDateTotal)}</strong></div>
+      <div class="partner-ledger-sum-row"><span>পার্টনারের লাভ</span><strong>${formatMoney(data.memberDatePartnerShare)}</strong></div>
+      <div class="partner-ledger-sum-row"><span>মালিকের অংশ</span><strong>${formatMoney(data.memberDateOwnerShare)}</strong></div>
+      <div class="partner-ledger-sum-row partner-ledger-due"><span>বাকি (Due)</span><strong>${formatMoney(data.memberDateCustomerDue)}</strong></div>
+      <div class="partner-ledger-sum-row"><span>হস্তান্তর বাকি</span><strong>${formatMoney(data.memberDateHandoverDue)}</strong></div>
+    </div>`;
 }
 
 function requestPartnerLedgerDate() {
@@ -828,6 +978,8 @@ function openPartnerDetail(uid) {
 }
 
 function closePartnerDetail() {
+  closePartnerTxnModal();
+  partnerLedgerTxns = [];
   partnerDetailState = { uid: '', date: '' };
   const modal = document.getElementById('partnerDetailModal');
   if (modal) modal.classList.remove('active');
