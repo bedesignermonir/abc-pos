@@ -23,6 +23,7 @@ document.addEventListener('DOMContentLoaded', () => {
   updateStats();
   renderInvoices();
   initCustomerSuggestions();
+  if (typeof initPartnerCustomerAssist === 'function') initPartnerCustomerAssist();
   renderSalesMetrics();
   updateCurrentInvoiceNo();
   const now = new Date();
@@ -67,6 +68,7 @@ document.addEventListener('DOMContentLoaded', () => {
       else if (modal.id === 'dueSettleModal') closeDueSettlementModal();
       else if (modal.id === 'customerDetailModal') closeCustomerDetail();
       else if (modal.id === 'customerDueModal') closeCustomerDuePopup();
+      else if (modal.id === 'partnerCustomerDueModal') closePartnerCustomerDuePopup();
       else if (modal.id === 'partnerTxnModal') closePartnerTxnModal();
       else if (modal.id === 'partnerDetailModal') closePartnerDetail();
     });
@@ -84,6 +86,7 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (activeModal.id === 'dueSettleModal') closeDueSettlementModal();
     else if (activeModal.id === 'customerDetailModal') closeCustomerDetail();
     else if (activeModal.id === 'customerDueModal') closeCustomerDuePopup();
+    else if (activeModal.id === 'partnerCustomerDueModal') closePartnerCustomerDuePopup();
     else if (activeModal.id === 'partnerTxnModal') closePartnerTxnModal();
     else if (activeModal.id === 'partnerDetailModal') closePartnerDetail();
   });

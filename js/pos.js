@@ -785,6 +785,8 @@ function settleMergedDueInvoices(newInvoice, entries, paidInCash) {
     prev.dueAmount = 0;
     prev.paymentStatus = 'paid';
     prev.settlements = Array.isArray(prev.settlements) ? prev.settlements : [];
+    const prevOwner = getInvoiceDueOwner(prev);
+    const mergeActor = getCurrentActorInfo();
     prev.settlements.push({
       id: 'merge-' + Date.now() + '-' + index,
       date: now,
@@ -792,7 +794,11 @@ function settleMergedDueInvoices(newInvoice, entries, paidInCash) {
       discount: 0,
       applied: due,
       source: paidInCash ? 'merged_cash' : 'merged_transfer',
-      intoInvoiceNo: newInvoice.invoiceNo
+      intoInvoiceNo: newInvoice.invoiceNo,
+      ownerUid: prevOwner.uid,
+      ownerRole: prevOwner.role,
+      collectedByUid: mergeActor.uid,
+      collectedByRole: mergeActor.role
     });
     if (paidInCash) prev.settledReceived = roundMoney(safeNum(prev.settledReceived) + due);
     prev.mergedIntoInvoiceNo = newInvoice.invoiceNo;
@@ -1087,6 +1093,10 @@ async function saveInvoiceOnly() {
   const existing = isEdit ? invoices.find(i => i.id === editingInvoiceId) : null;
   const paymentTypeEl = document.querySelector('input[name="invoicePaymentType"]:checked');
   const paymentType = paymentTypeEl ? paymentTypeEl.value : 'cash';
+  const previousAuditSnapshot = isEdit && existing ? snapshotInvoiceForAudit(existing) : null;
+  const existingWasDue = Boolean(existing && (existing.paymentType === 'due' || existing.paymentStatus === 'due'));
+  const convertedCashToDue = Boolean(isEdit && existing && !existingWasDue && paymentType === 'due');
+  const actorInfo = getCurrentActorInfo();
 
   // "যোগ করুন" দিয়ে আগের বাকি যোগ করা হলে সেই বাকি ইনভয়েসগুলো এখানেই পরিশোধ হবে
   let mergeEntries = [];
@@ -1106,6 +1116,8 @@ async function saveInvoiceOnly() {
   }
   const mergedTotal = roundMoney(mergeEntries.reduce((sum, entry) => sum + entry.due, 0));
 
+  const priorSettled = isEdit && existing
+    ? roundMoney(safeNum(existing.settledReceived) + safeNum(existing.settledDiscount)) : 0;
   const invoice = {
     id: isEdit ? editingInvoiceId : Date.now(),
     invoiceNo: isEdit && existing && existing.invoiceNo ? existing.invoiceNo : generateInvoiceNo(nextInvoiceNumber),
@@ -1113,20 +1125,47 @@ async function saveInvoiceOnly() {
     discount: discount, discountAmount: discountAmount, discountType: discountType,
     paymentType: paymentType,
     paymentStatus: paymentType === 'due' ? 'due' : 'paid',
-    dueAmount: paymentType === 'due' ? roundMoney(total + mergedTotal) : 0,
+    dueAmount: paymentType === 'due' ? roundMoney(Math.max(0, total + mergedTotal - priorSettled)) : 0,
     cashBalanceApplied: paymentType === 'cash',
     mergedDueTotal: mergedTotal,
     mergedDueEntries: mergeEntries.map(entry => ({ id: entry.id, invoiceNo: entry.invoiceNo, amount: entry.due })),
-    date: isEdit && existing && existing.date ? existing.date : new Date().toISOString()
+    date: isEdit && existing && existing.date ? existing.date : new Date().toISOString(),
+    createdByUid: isEdit && existing ? (existing.createdByUid || actorInfo.uid) : actorInfo.uid,
+    createdByName: isEdit && existing ? (existing.createdByName || actorInfo.name) : actorInfo.name,
+    createdByRole: isEdit && existing ? (existing.createdByRole || 'Admin') : 'Admin',
+    dueOwnerUid: isEdit && existing ? getInvoiceDueOwner(existing).uid : actorInfo.uid,
+    dueOwnerRole: isEdit && existing ? getInvoiceDueOwner(existing).role : 'Admin'
   };
   if (isEdit && existing) {
     invoice.mergedDueTotal = roundMoney(safeNum(existing.mergedDueTotal));
     invoice.mergedDueEntries = Array.isArray(existing.mergedDueEntries) ? existing.mergedDueEntries : [];
+    invoice.settledReceived = roundMoney(safeNum(existing.settledReceived));
+    invoice.settledDiscount = roundMoney(safeNum(existing.settledDiscount));
+    invoice.settlements = Array.isArray(existing.settlements) ? existing.settlements : [];
   }
 
   const costResult = calculateInvoiceCost(invoice);
   if (costResult.missingCostItems.length) {
     return showToast('সেটিংসে কস্টিং প্রাইস সেট করুন: ' + costResult.missingCostItems.join(', '), 'error');
+  }
+
+  // প্রতিটি এডিট/নগদ→বাকি রূপান্তরে অপরিবর্তনীয় অডিট এন্ট্রি (ডকে + audit_logs কালেকশনে)
+  let auditEntry = null;
+  if (isEdit && existing) {
+    auditEntry = createInvoiceAuditEntry({
+      entityType: 'invoice',
+      entityId: invoice.id,
+      invoiceNo: invoice.invoiceNo,
+      ownerUid: invoice.dueOwnerUid,
+      ownerRole: invoice.dueOwnerRole,
+      actionType: convertedCashToDue ? 'cash_to_due' : 'edit',
+      convertedCashToDue: convertedCashToDue,
+      previousValues: previousAuditSnapshot,
+      newValues: snapshotInvoiceForAudit(invoice)
+    });
+    invoice.editHistory = (Array.isArray(existing.editHistory) ? existing.editHistory : []).concat([auditEntry]);
+  } else {
+    invoice.editHistory = [];
   }
 
   try {
@@ -1150,18 +1189,23 @@ async function saveInvoiceOnly() {
     // নগদ বিক্রয়ের অঙ্ক স্বয়ংক্রিয়ভাবে অপারেশনাল ক্যাশ ব্যালেন্সে যোগ/সমন্বয় হয়
     // পুরোনো (ক্যাশ-ট্র্যাকিংয়ের আগের) ইনভয়েস এডিট করলে ব্যালেন্স দ্বিগুণ হয় না
     const payableTotal = invoicePayableTotal(invoice);
-    const cashTracked = !isEdit || (existing && existing.cashBalanceApplied === true);
-    const cashAppliedNow = paymentType === 'cash' && cashTracked ? payableTotal : 0;
+    // পুরোনো (ক্যাশ-ট্র্যাকিংয়ের আগের) নগদ বিল এডিট করলে ব্যালেন্স দ্বিগুণ হয় না
+    const legacyUntrackedEdit = isEdit && existing && existing.cashBalanceApplied !== true
+      && !existingWasDue && paymentType === 'cash' && safeNum(existing.total) > 0;
+    const cashAppliedNow = paymentType === 'cash' && !legacyUntrackedEdit ? payableTotal : 0;
     const cashAppliedBefore = isEdit && existing && existing.cashBalanceApplied === true
       ? invoicePayableTotal(existing) : 0;
     const cashDelta = roundMoney(cashAppliedNow - cashAppliedBefore);
-    if (cashDelta) applyOperationalCashDelta(cashDelta, 'sale');
+    if (cashDelta) applyOperationalCashDelta(cashDelta, convertedCashToDue ? 'cash_to_due' : 'sale');
 
     const action = isEdit ? 'আপডেট হয়েছে: ' : 'সেভ হয়েছে: ';
-    const cashNote = paymentType === 'cash' ? ' · ক্যাশ ব্যালেন্সে যোগ হয়েছে' : ' · বাকি হিসেবে রেকর্ড হয়েছে';
+    const cashNote = convertedCashToDue
+      ? ' · নগদ থেকে বাকিতে রূপান্তর হয়েছে (অডিট লগে সংরক্ষিত)'
+      : (paymentType === 'cash' ? ' · ক্যাশ ব্যালেন্সে যোগ হয়েছে' : ' · বাকি হিসেবে রেকর্ড হয়েছে');
     if (currentUserId) {
       showToast('✓ ইনভয়েস লোকালি ' + action + invoice.invoiceNo + cashNote + ' — ক্লাউডে সিঙ্ক হচ্ছে');
       saveInvoiceToFirebase(invoice);
+      if (auditEntry) saveAuditLogToFirebase(auditEntry);
     } else {
       showToast('✓ ইনভয়েস লোকাল স্টোরেজে ' + action + invoice.invoiceNo + cashNote);
     }
@@ -1587,7 +1631,7 @@ function renderInvoices() {
 <div class="invoice-item" onclick="viewInvoice(${inv.id})">
   <div class="top">
     <div>
-      <div class="inv-no">${inv.invoiceNo || 'N/A'}</div>
+      <div class="inv-no">${inv.invoiceNo || 'N/A'}${buildInvoiceEditBadges(inv)}</div>
       <div class="customer" style="margin-top:4px;">👤 ${inv.customer}</div>
     </div>
     <div class="amount">${formatMoney(inv.total)}</div>
@@ -1633,15 +1677,116 @@ function isPartnerDueScoped() {
   return Boolean(currentAccess && currentAccess.role === 'Partner/Staff');
 }
 
+/* ───────── বাকির মালিকানা ও অডিট লগ (পার্টনার-ভিত্তিক আলাদা হিসাব) ───────── */
+
+// একটি ইনভয়েস/পার্টনার বিলের বাকি কোন অ্যাকাউন্টের — Admin নাকি নির্দিষ্ট পার্টনার
+function getInvoiceDueOwner(inv) {
+  if (!inv) return { uid: '', role: 'Admin' };
+  const explicitRole = String(inv.dueOwnerRole || '').trim();
+  const partnerUidValue = String(inv.partnerUid || inv.sourcePartnerUid || '').trim();
+  if (explicitRole === 'Partner/Staff' || partnerUidValue) {
+    return { uid: String(inv.dueOwnerUid || partnerUidValue || '').trim(), role: 'Partner/Staff' };
+  }
+  return { uid: String(inv.dueOwnerUid || inv.createdByUid || currentUserId || 'admin').trim(), role: 'Admin' };
+}
+
+function getCurrentActorInfo() {
+  const role = (currentAccess && currentAccess.role) || 'Admin';
+  const email = (currentUser && currentUser.email) || (currentAccess && currentAccess.email) || '';
+  const name = (currentUser && (currentUser.displayName || currentUser.email))
+    || (currentAccess && (currentAccess.displayName || currentAccess.email)) || email || 'Admin';
+  return { uid: currentUserId || '', name: String(name), email: String(email), role };
+}
+
+function snapshotInvoiceForAudit(inv) {
+  if (!inv) return {};
+  const items = (Array.isArray(inv.items) ? inv.items : []).map(item => ({
+    name: String((item && item.name) || ''),
+    qty: safeNum(item && item.qty),
+    price: safeNum(item && item.price),
+    costPrice: safeNum(item && item.costPrice),
+    total: roundMoney(safeNum(item && item.total))
+  }));
+  return {
+    invoiceNo: inv.invoiceNo || '', customer: inv.customer || '', phone: inv.phone || '',
+    paymentType: inv.paymentType || 'cash', paymentStatus: inv.paymentStatus || 'paid',
+    subtotal: roundMoney(safeNum(inv.subtotal)), discount: roundMoney(safeNum(inv.discount)),
+    total: roundMoney(safeNum(inv.total)), dueAmount: roundMoney(safeNum(inv.dueAmount)),
+    costTotal: roundMoney(safeNum(inv.costTotal)), netProfit: roundMoney(safeNum(inv.netProfit)),
+    mergedDueTotal: roundMoney(safeNum(inv.mergedDueTotal)), items
+  };
+}
+
+function createInvoiceAuditEntry(opts) {
+  const o = opts || {};
+  const actor = getCurrentActorInfo();
+  const ownerRole = o.ownerRole || actor.role;
+  const ownerUid = o.ownerUid || actor.uid;
+  return {
+    id: 'audit-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+    entityType: o.entityType || 'invoice',
+    entityId: String(o.entityId === undefined || o.entityId === null ? '' : o.entityId),
+    invoiceNo: o.invoiceNo || '',
+    ownerUid, ownerRole,
+    partnerUid: o.partnerUid || (ownerRole === 'Partner/Staff' ? ownerUid : ''),
+    editedByUid: actor.uid, editedByName: actor.name, editedByEmail: actor.email, editedByRole: actor.role,
+    timestamp: new Date().toISOString(),
+    actionType: o.actionType || 'edit',
+    convertedCashToDue: Boolean(o.convertedCashToDue),
+    previousValues: o.previousValues || {},
+    newValues: o.newValues || {}
+  };
+}
+
+function buildInvoiceAuditHtml(history) {
+  const list = Array.isArray(history) ? history.filter(Boolean) : [];
+  if (!list.length) return '';
+  const fmt = v => formatMoney(safeNum(v));
+  const rows = list.slice().reverse().map(entry => {
+    const prev = entry.previousValues || {};
+    const next = entry.newValues || {};
+    const isConv = Boolean(entry.convertedCashToDue || entry.actionType === 'cash_to_due');
+    const actionLabel = isConv ? '💵→📋 নগদ থেকে বাকি রূপান্তর'
+      : (entry.actionType === 'due_collection' ? '✅ বাকি আদায়'
+        : (entry.actionType === 'due_transfer' ? '🔁 বাকি স্থানান্তর' : '✏️ এডিট করা হয়েছে'));
+    const changes = [];
+    if (String(prev.customer || '') !== String(next.customer || '')) changes.push('কাস্টমার: ' + escapeHtml(prev.customer || '—') + ' → ' + escapeHtml(next.customer || '—'));
+    if (String(prev.phone || '') !== String(next.phone || '')) changes.push('ফোন: ' + escapeHtml(prev.phone || '—') + ' → ' + escapeHtml(next.phone || '—'));
+    if (String(prev.paymentType || '') !== String(next.paymentType || '')) changes.push('পেমেন্ট: ' + escapeHtml(prev.paymentType || '—') + ' → ' + escapeHtml(next.paymentType || '—'));
+    if (safeNum(prev.total) !== safeNum(next.total)) changes.push('সর্বমোট: ' + fmt(prev.total) + ' → ' + fmt(next.total));
+    if (safeNum(prev.dueAmount) !== safeNum(next.dueAmount)) changes.push('বাকি: ' + fmt(prev.dueAmount) + ' → ' + fmt(next.dueAmount));
+    if (safeNum(prev.discount) !== safeNum(next.discount)) changes.push('ডিসকাউন্ট: ' + fmt(prev.discount) + ' → ' + fmt(next.discount));
+    if ((prev.items || []).length !== (next.items || []).length) changes.push('আইটেম সংখ্যা: ' + toBnNum((prev.items || []).length) + ' → ' + toBnNum((next.items || []).length));
+    return `<div class="audit-entry${isConv ? ' converted' : ''}" style="border:1px solid ${isConv ? '#fca5a5' : '#e2e8f0'};background:${isConv ? '#fef2f2' : '#f8fafc'};border-radius:10px;padding:10px 12px;margin-top:8px;">
+      <div style="font-weight:800;font-size:12px;color:${isConv ? '#b91c1c' : '#334155'};">${actionLabel}<span style="font-weight:600;color:#64748b;"> · ${formatDate(entry.timestamp)} ${formatTime(entry.timestamp)}</span></div>
+      <div style="font-size:12px;color:#475569;margin-top:4px;">👤 ${escapeHtml(entry.editedByName || entry.editedByUid || '')} (${escapeHtml(entry.editedByRole || '')})${entry.editedByEmail ? ' · ' + escapeHtml(entry.editedByEmail) : ''}</div>
+      ${isConv ? `<div style="font-size:12px;color:#b91c1c;font-weight:700;margin-top:4px;">আগে: নগদ ${fmt(prev.total)} → এখন: বাকি ${fmt(next.dueAmount || next.total)}</div>` : ''}
+      ${changes.length ? `<div style="font-size:12px;color:#334155;margin-top:4px;">${changes.join('<br>')}</div>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="invoice-audit-history" style="margin-top:12px;">
+    <div style="font-weight:800;color:var(--dark);font-size:13px;">📜 এডিট ও অডিট ইতিহাস (${toBnNum(list.length)})</div>
+    ${rows}
+  </div>`;
+}
+
+function buildInvoiceEditBadges(inv) {
+  const history = Array.isArray(inv && inv.editHistory) ? inv.editHistory : [];
+  if (!history.length) return '';
+  const converted = history.some(e => e && (e.convertedCashToDue || e.actionType === 'cash_to_due'));
+  return `<span style="display:inline-block;font-size:10px;font-weight:800;padding:2px 6px;border-radius:999px;background:${converted ? '#fee2e2' : '#fef3c7'};color:${converted ? '#b91c1c' : '#92400e'};margin-left:6px;">${converted ? '💵→📋 নগদ→বাকি' : '✏️ এডিটেড'}</span>`;
+}
+
 function isDueInvoiceVisibleToCurrentUser(inv) {
   if (!inv) return false;
-  if (!isPartnerDueScoped()) return true;
-  const uid = currentUserId;
-  if (!uid) return false;
-  return inv.partnerUid === uid
-    || inv.createdByUid === uid
-    || inv.createdBy === uid
-    || inv.sourcePartnerUid === uid;
+  const owner = getInvoiceDueOwner(inv);
+  if (isPartnerDueScoped()) {
+    const uid = currentUserId;
+    if (!uid) return false;
+    return owner.role === 'Partner/Staff' && owner.uid === uid;
+  }
+  // অ্যাডমিনের বাকি তালিকা/অ্যালার্টে শুধু অ্যাডমিনের নিজের বাকি আসে — পার্টনারের বাকি আলাদা থাকবে
+  return owner.role !== 'Partner/Staff';
 }
 
 // বাকি থাকা ইনভয়েসগুলো নতুন থেকে পুরোনো ক্রমে
@@ -1815,8 +1960,10 @@ function sortDueInvoicesForSettlement(list) {
 function pendingDueInvoices() {
   if (!pendingDueSettlement || !Array.isArray(pendingDueSettlement.ids)) return [];
   const ids = new Set(pendingDueSettlement.ids.map(id => String(id)));
-  return sortDueInvoicesForSettlement(invoices.filter(inv =>
-    inv && ids.has(String(inv.id)) && invoiceDueAmount(inv) > 0.001));
+  const source = pendingDueSettlement.source === 'partner'
+    ? (Array.isArray(partnerSales) ? partnerSales : []) : invoices;
+  return sortDueInvoicesForSettlement(source.filter(inv =>
+    inv && ids.has(String(inv.docId || inv.id)) && invoiceDueAmount(inv) > 0.001));
 }
 
 function openDueSettlementForInvoices(ids, customerName, customerPhone) {
@@ -1892,6 +2039,9 @@ function updateDueSettlePreview() {
 }
 
 function confirmDueSettlement() {
+  if (pendingDueSettlement && pendingDueSettlement.source === 'partner' && typeof confirmPartnerDueSettlement === 'function') {
+    return confirmPartnerDueSettlement();
+  }
   const list = pendingDueInvoices();
   if (!list.length) {
     closeDueSettlementModal();
@@ -1910,6 +2060,9 @@ function confirmDueSettlement() {
   let remainingDiscount = discount;
   const touched = [];
   const receipts = [];
+  let adminCashReceived = 0;
+  const partnerCollections = new Map();
+  const settleActor = getCurrentActorInfo();
 
   // পুরোনো বিল আগে (FIFO): প্রতিটি বিলের যতটা বাকি মেটে, ঠিক ততটাই তার বিপরীতে রেকর্ড হয়
   list.forEach((inv, index) => {
@@ -1923,6 +2076,7 @@ function confirmDueSettlement() {
     remainingApplied = roundMoney(remainingApplied - alloc);
     remainingDiscount = roundMoney(Math.max(0, remainingDiscount - discountPart));
 
+    const owner = getInvoiceDueOwner(inv);
     inv.settlements = Array.isArray(inv.settlements) ? inv.settlements : [];
     inv.settlements.push({
       id: 'stl-' + Date.now() + '-' + index,
@@ -1930,7 +2084,12 @@ function confirmDueSettlement() {
       received: receivedPart,
       discount: discountPart,
       applied: alloc,
-      source: list.length > 1 ? 'group_settlement' : 'settlement'
+      source: list.length > 1 ? 'group_settlement' : 'settlement',
+      ownerUid: owner.uid,
+      ownerRole: owner.role,
+      collectedByUid: settleActor.uid,
+      collectedByName: settleActor.name,
+      collectedByRole: settleActor.role
     });
     inv.settledReceived = roundMoney(safeNum(inv.settledReceived) + receivedPart);
     inv.settledDiscount = roundMoney(safeNum(inv.settledDiscount) + discountPart);
@@ -1939,20 +2098,42 @@ function confirmDueSettlement() {
     inv.lastSettlementAt = now;
     touched.push(inv);
     receipts.push(receivedPart);
+    // অ্যাডমিনের বাকি → অ্যাডমিনের ক্যাশ; পার্টনারের বাকি → সেই পার্টনারের অ্যাকাউন্টে (আলাদা)
+    if (owner.role === 'Partner/Staff' && owner.uid) {
+      const entry = partnerCollections.get(owner.uid) || { received: 0, discount: 0, invoices: [] };
+      entry.received = roundMoney(entry.received + receivedPart);
+      entry.discount = roundMoney(entry.discount + discountPart);
+      entry.invoices.push(inv.invoiceNo || String(inv.id));
+      partnerCollections.set(owner.uid, entry);
+    } else {
+      adminCashReceived = roundMoney(adminCashReceived + receivedPart);
+    }
   });
 
   if (!touched.length) return showToast('পরিশোধ রেকর্ড করা যায়নি', 'error');
-  const cashReceived = roundMoney(receipts.reduce((sum, amount) => sum + amount, 0));
+  const cashReceived = adminCashReceived;
   const remainingTotal = roundMoney(list.reduce((sum, inv) => sum + invoiceDueAmount(inv), 0));
 
   localStorage.setItem('pos_invoices', JSON.stringify(invoices));
-  // শুধু হাতে আসা টাকাই ক্যাশে যোগ হয়; ডিসকাউন্ট ক্যাশে যোগ হয় না
+  // শুধু অ্যাডমিনের হাতে আসা টাকাই অ্যাডমিন ক্যাশে যোগ হয়; ডিসকাউন্ট ক্যাশে যোগ হয় না
   if (cashReceived > 0 && typeof applyOperationalCashDelta === 'function') {
     applyOperationalCashDelta(cashReceived, 'due_settlement');
   } else if (cashReceived > 0) {
     setExpectedCashBalance(expectedCashBalance + cashReceived);
   }
   if (currentUserId) touched.forEach(inv => saveInvoiceToFirebase(inv));
+  // পার্টনারের বাকি আদায় হলে সেই পার্টনারের settlement রেকর্ডে আলাদা করে রাখা হয়
+  partnerCollections.forEach((entry, partnerUid) => {
+    const docId = 'duecol-' + partnerUid + '-' + Date.now();
+    const doc = {
+      id: docId, type: 'due_collection', partnerUid, ownerUid: partnerUid, ownerRole: 'Partner/Staff',
+      source: 'admin_due_settlement', received: entry.received, discount: entry.discount,
+      applied: roundMoney(entry.received + entry.discount), invoices: entry.invoices,
+      collectedByUid: settleActor.uid, collectedByName: settleActor.name, collectedByRole: settleActor.role,
+      createdAt: now
+    };
+    if (typeof savePartnerDueCollectionToFirebase === 'function' && currentUserId) savePartnerDueCollectionToFirebase(doc);
+  });
 
   const label = touched.length > 1
     ? toBnNum(touched.length) + 'টি বিল'
@@ -2047,6 +2228,7 @@ function sendGroupDueReminder(index) {
 
 function editInvoice(id) {
   if (currentAccess.role === 'Partner/Staff') return showToast('পার্টনার অ্যাকাউন্ট থেকে ইনভয়েস এডিট করা যাবে না।', 'error');
+  if (currentAccess.role === 'Partner/Staff') return showToast('পার্টনার অ্যাকাউন্টের বিল ইনভয়েস তালিকা থেকে এডিট করুন।', 'error');
   const inv = invoices.find(i => i.id === id);
   if (!inv) return showToast('ইনভয়েস খুঁজে পাওয়া যায়নি', 'error');
 
@@ -2068,6 +2250,9 @@ function editInvoice(id) {
 
   document.getElementById('discountAmount').value = String(inv.discountAmount != null ? inv.discountAmount : 0);
   document.getElementById('discountType').value = inv.discountType === 'percent' ? 'percent' : 'amount';
+  const editPaymentType = (inv.paymentType === 'due' || inv.paymentStatus === 'due') ? 'due' : 'cash';
+  const editPayRadio = document.querySelector('input[name="invoicePaymentType"][value="' + editPaymentType + '"]');
+  if (editPayRadio) editPayRadio.checked = true;
   calculateTotal();
 
   document.getElementById('currentInvNo').textContent = inv.invoiceNo || generateInvoiceNo(nextInvoiceNumber);
@@ -2150,6 +2335,7 @@ function viewInvoice(id) {
   </div>
 </div>
   `;
+  detail.innerHTML += buildInvoiceAuditHtml(inv.editHistory);
   document.getElementById('invoiceModal').classList.add('active');
 }
 

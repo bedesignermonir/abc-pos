@@ -9,6 +9,13 @@ let partnerLedgerTxns = [];
 let partnerHistoryTxns = [];
 let partnerActiveView = 'sales';
 let partnerDueGroups = [];
+let editingPartnerSaleId = null;
+let partnerMergedDueState = null;
+let partnerCustomerDirectory = [];
+let partnerCustomerDueInvoices = [];
+let partnerSuggestState = { activeInput: null, items: [], activeIndex: -1 };
+let partnerAssistInitialized = false;
+let adminAuditLogs = [];
 
 function refreshPartnerSaleCatalog() {
   const container = document.getElementById('partnerItemsContainer');
@@ -206,11 +213,17 @@ async function attachPartnerListeners(uid) {
   const partnerItemsContainer = document.getElementById('partnerItemsContainer');
   if (partnerItemsContainer) partnerItemsContainer.replaceChildren();
   addPartnerSaleItem();
+  editingPartnerSaleId = null;
+  partnerMergedDueState = null;
+  updatePartnerSaleEditUi();
+  updatePartnerMergedDueBanner();
+  initPartnerCustomerAssist();
   renderPartnerDashboard();
   const salesUnsubscribe = getPartnerSalesRef().where('partnerUid', '==', uid)
     .onSnapshot(snapshot => {
       partnerSales = snapshot.docs.map(doc => ({ ...doc.data(), docId: doc.id }))
         .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      buildPartnerCustomerDirectory();
       renderPartnerDashboard();
     }, error => handleFirestoreSyncError('পার্টনার বিক্রয়', error));
   const expensesUnsubscribe = getPartnerExpensesRef().where('partnerUid', '==', uid)
@@ -283,10 +296,16 @@ function renderPartnerDashboard() {
   // Only unsettled cash sales can contribute to the amount due for handover.
   const handoverEligibleSales = dateSales.filter(sale =>
     !settledSales.has(sale.docId) && sale.paymentType !== 'due' && safeNum(sale.dueAmount) <= 0);
+  // এই পার্টনারের নিজের বাকি থেকে আদায় হওয়া টাকাও তার হস্তান্তর হিসাবে যোগ হয় (অন্যের বাকি কখনো নয়)
+  const dueCollectionSales = dateSales.filter(sale =>
+    !settledSales.has(sale.docId) && getPartnerSaleDueCollected(sale) > 0.001);
 
-  const pendingSalesTotal = handoverEligibleSales.reduce((sum, sale) => sum + safeNum(sale.total), 0);
-  const pendingPartnerProfit = handoverEligibleSales.reduce(
-    (sum, sale) => sum + calculatePartnerProfitShares(sale, partnerPercent).partnerShare, 0);
+  const pendingSalesTotal = roundMoney(
+    handoverEligibleSales.reduce((sum, sale) => sum + safeNum(sale.total), 0)
+    + dueCollectionSales.reduce((sum, sale) => sum + getPartnerSaleDueCollected(sale), 0));
+  const pendingPartnerProfit = roundMoney(
+    handoverEligibleSales.reduce((sum, sale) => sum + calculatePartnerProfitShares(sale, partnerPercent).partnerShare, 0)
+    + dueCollectionSales.reduce((sum, sale) => sum + getPartnerSaleDueCollectedPartnerShare(sale, partnerPercent), 0));
 
   const dateExpenses = partnerExpenses.filter(expense => localDateKey(expense.date) === selectedDate);
   const pendingPartnerExpenses = dateExpenses
@@ -336,7 +355,8 @@ function renderPartnerDashboard() {
       ? '<div class="invoice-list partner-history-list">' + partnerHistoryTxns.map((txn, index) =>
         buildPartnerTxnRowHtml(txn, index, 'openPartnerHistoryTxn',
           `<span class="partner-inv-tag">আমার অংশ ${formatMoney(txn.partnerShare)}</span>`,
-          'sendPartnerHistoryTxnWhatsApp', 'printPartnerHistoryTxn')).join('') + '</div>'
+          'sendPartnerHistoryTxnWhatsApp', 'printPartnerHistoryTxn',
+          txn.settled ? '' : 'editPartnerHistoryTxn')).join('') + '</div>'
       : '<div class="empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
   }
   const expenseList = document.getElementById('partnerExpensesHistory');
@@ -348,6 +368,7 @@ function renderPartnerDashboard() {
   }
   renderPartnerDueList();
   renderPartnerCustomerList();
+  updatePartnerDueAlert();
   applyPartnerView();
 }
 
@@ -379,6 +400,25 @@ function partnerSaleDueAmount(sale) {
   }
   return (sale.paymentType === 'due' || sale.paymentStatus === 'due')
     ? Math.max(0, Number(safeNum(sale.total).toFixed(2))) : 0;
+}
+
+// এই পার্টনার বিলের বাকি থেকে এখন পর্যন্ত আদায় হওয়া টাকা (শুধু এই বিলের নিজের হিসাব)
+function getPartnerSaleDueCollected(sale) {
+  if (!sale) return 0;
+  if (sale.dueCollectedReceived !== undefined && sale.dueCollectedReceived !== null && sale.dueCollectedReceived !== '') {
+    return Math.max(0, Number(safeNum(sale.dueCollectedReceived).toFixed(2)));
+  }
+  return Number((Array.isArray(sale.settlements) ? sale.settlements : [])
+    .filter(entry => entry && entry.source === 'partner_due_collection')
+    .reduce((sum, entry) => sum + safeNum(entry.received), 0).toFixed(2));
+}
+
+function getPartnerSaleDueCollectedPartnerShare(sale, sharePercent) {
+  const collected = getPartnerSaleDueCollected(sale);
+  const total = Math.max(0, safeNum(sale && sale.total));
+  if (collected <= 0.001 || total <= 0.001) return 0;
+  const shares = calculatePartnerProfitShares(sale, sharePercent);
+  return Number((shares.partnerShare * Math.min(1, collected / total)).toFixed(2));
 }
 
 function getPartnerDueGroups() {
@@ -458,6 +498,7 @@ function renderPartnerDueList() {
   <div class="due-meta">📅 ${dateRange}</div>
   <div class="due-breakdown">${breakdown} = ${formatMoney(group.totalDue)}</div>
   <div class="due-actions">
+    <button type="button" class="due-pay" onclick="openPartnerDueSettlementByGroup(${index})">✅ পরিশোধ করুন</button>
     <button type="button" class="due-wa" onclick="sendPartnerDueReminder(${index})">📱 WhatsApp রিমাইন্ডার</button>
   </div>
 </div>`;
@@ -539,6 +580,523 @@ function renderPartnerCustomerList() {
 </div>`).join('');
 }
 
+/* ───────── পার্টনার ইনভয়েস এডিট, বাকি আদায় ও কাস্টমার অটোকমপ্লিট ───────── */
+
+function updatePartnerSaleEditUi() {
+  const submit = document.getElementById('partnerSaleSubmitBtn');
+  const cancel = document.getElementById('partnerCancelEditBtn');
+  const title = document.getElementById('partnerSaleFormTitle');
+  const isEdit = Boolean(editingPartnerSaleId);
+  if (submit) submit.textContent = isEdit ? '✏️ পরিবর্তন সংরক্ষণ করুন' : 'বিক্রি সংরক্ষণ';
+  if (cancel) cancel.hidden = !isEdit;
+  if (title) title.textContent = isEdit ? '✏️ ইনভয়েস এডিট করুন' : 'নতুন বিল তৈরি করুন';
+}
+
+function editPartnerSale(saleId) {
+  if (!currentAccess || currentAccess.role !== 'Partner/Staff') return showToast('পার্টনার অ্যাকাউন্ট থেকেই বিল এডিট করা যায়।', 'error');
+  const sale = partnerSales.find(s => String(s.docId || s.id) === String(saleId));
+  if (!sale) return showToast('ইনভয়েস খুঁজে পাওয়া যায়নি', 'error');
+  if (sale.partnerUid !== currentUserId) return showToast('এই ইনভয়েস আপনার নয়।', 'error');
+  if (sale.settled === true) return showToast('হস্তান্তরিত ইনভয়েস এডিট করা যাবে না।', 'error');
+
+  editingPartnerSaleId = String(sale.docId || sale.id);
+  partnerMergedDueState = null;
+  updatePartnerMergedDueBanner();
+
+  document.getElementById('partnerCustomer').value = sale.customer || '';
+  document.getElementById('partnerPhone').value = sale.phone || '';
+  const payType = (sale.paymentType === 'due' || sale.paymentStatus === 'due') ? 'due' : 'cash';
+  const radio = document.querySelector('input[name="partnerPaymentType"][value="' + payType + '"]');
+  if (radio) radio.checked = true;
+
+  const container = document.getElementById('partnerItemsContainer');
+  container.replaceChildren();
+  const sourceItems = Array.isArray(sale.items) && sale.items.length
+    ? sale.items : [{ name: '', qty: 1, price: 0, costPrice: 0 }];
+  sourceItems.forEach(item => {
+    addPartnerSaleItem(item.name || '');
+    const row = container.lastElementChild;
+    if (!row) return;
+    const select = row.querySelector('.partner-item-select');
+    const custom = row.querySelector('.partner-custom-name');
+    const matched = [...select.options].some(opt => opt.value === item.name);
+    if (item.name && !matched) {
+      select.value = '__custom__';
+      custom.hidden = false;
+      custom.value = item.name;
+    }
+    row.querySelector('.partner-item-qty').value = String(safeNum(item.qty) || 1);
+    row.querySelector('.partner-item-price').value = String(safeNum(item.price));
+    row.querySelector('.partner-item-cost').value = String(safeNum(item.costPrice));
+  });
+  const rawDiscountAmount = sale.discountAmount !== undefined && sale.discountAmount !== null && sale.discountAmount !== ''
+    ? sale.discountAmount : (sale.discountType === 'percent' ? 0 : safeNum(sale.discount));
+  document.getElementById('partnerDiscountAmount').value = String(safeNum(rawDiscountAmount));
+  document.getElementById('partnerDiscountType').value = sale.discountType === 'percent' ? 'percent' : 'amount';
+  calculatePartnerSale();
+  updatePartnerSaleEditUi();
+  updatePartnerDueAlert();
+  closePartnerTxnModal();
+  switchPartnerView('sales');
+  try { document.getElementById('partnerSaleForm').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { }
+  showToast('✏️ এডিট মোডে খোলা হয়েছে: ' + (sale.invoiceNo || ''));
+}
+
+function editPartnerHistoryTxn(index) {
+  const txn = partnerHistoryTxns[Number(index)];
+  if (!txn) return showToast('লেনদেনের তথ্য পাওয়া যায়নি।', 'error');
+  editPartnerSale(txn.docId || txn.key);
+}
+
+function cancelPartnerSaleEdit() {
+  editingPartnerSaleId = null;
+  partnerMergedDueState = null;
+  const form = document.getElementById('partnerSaleForm');
+  if (form) form.reset();
+  const container = document.getElementById('partnerItemsContainer');
+  if (container) container.replaceChildren();
+  addPartnerSaleItem();
+  calculatePartnerSale();
+  updatePartnerSaleEditUi();
+  updatePartnerMergedDueBanner();
+  updatePartnerDueAlert();
+  showToast('এডিট বাতিল হয়েছে');
+}
+
+function openPartnerDueSettlementByGroup(index) {
+  const group = partnerDueGroups[Number(index)];
+  if (!group) return showToast('বাকির হিসাব পাওয়া যায়নি', 'error');
+  const ids = (group.invoices || []).map(inv => String(inv.id));
+  const list = (Array.isArray(partnerSales) ? partnerSales : []).filter(s =>
+    ids.includes(String(s.docId || s.id)) && partnerSaleDueAmount(s) > 0.001
+      && s.partnerUid === currentUserId);
+  if (!list.length) return showToast('এই বিলে কোনো বাকি নেই', 'error');
+  pendingDueSettlement = {
+    source: 'partner',
+    ids: list.map(s => String(s.docId || s.id)),
+    customer: group.name,
+    phone: group.phone
+  };
+  const totalDue = roundMoney(list.reduce((sum, s) => sum + partnerSaleDueAmount(s), 0));
+  const info = document.getElementById('dueSettleInfo');
+  if (info) {
+    info.innerHTML = `<div><strong>${escapeHtml(group.name || 'কাস্টমার')}</strong>${group.phone ? ' · 📱 ' + escapeHtml(group.phone) : ''}</div>
+      <div>${toBnNum(list.length)}টি বিল · ${list.map(s => escapeHtml(s.invoiceNo || 'N/A')).join(', ')}</div>
+      <div style="color:#dc2626;font-weight:800;">মোট বাকি: ${formatMoney(totalDue)}</div>
+      <div class="due-meta" style="color:#475569;">এই আদায় শুধু আপনার পার্টনার হিসাবেই যুক্ত হবে (${escapeHtml(getCurrentActorInfo().name)}), অ্যাডমিন বা অন্য পার্টনারের হিসাবে নয়।</div>`;
+  }
+  const receivedEl = document.getElementById('dueSettleReceived');
+  const discountEl = document.getElementById('dueSettleDiscount');
+  if (receivedEl) receivedEl.value = String(totalDue);
+  if (discountEl) discountEl.value = '0';
+  updateDueSettlePreview();
+  const modal = document.getElementById('dueSettleModal');
+  if (modal) modal.classList.add('active');
+}
+
+function confirmPartnerDueSettlement() {
+  const partnerUid = currentUserId;
+  if (!currentAccess || currentAccess.role !== 'Partner/Staff' || !partnerUid) {
+    return showToast('শুধু পার্টনার নিজের বাকি আদায় করতে পারবেন।', 'error');
+  }
+  const list = pendingDueInvoices().filter(s => s && s.partnerUid === partnerUid);
+  if (!list.length) {
+    closeDueSettlementModal();
+    return showToast('পরিশোধের জন্য কোনো বাকি পাওয়া যায়নি', 'error');
+  }
+  const totalDue = roundMoney(list.reduce((sum, s) => sum + partnerSaleDueAmount(s), 0));
+  const { received, discount } = readDueSettleInputs();
+  if (received + discount <= 0) return showToast('প্রাপ্ত টাকা অথবা ডিসকাউন্টের পরিমাণ দিন', 'error');
+  if (received + discount - totalDue > 0.001) {
+    return showToast('প্রাপ্ত টাকা + ডিসকাউন্ট বর্তমান বাকি ' + formatMoney(totalDue) + ' এর চেয়ে বেশি হতে পারবে না', 'error');
+  }
+
+  const applied = roundMoney(received + discount);
+  const now = new Date().toISOString();
+  const actor = getCurrentActorInfo();
+  let remainingApplied = applied;
+  let remainingDiscount = discount;
+  const touched = [];
+  const receipts = [];
+  const auditEntries = [];
+
+  list.forEach((sale, index) => {
+    if (remainingApplied <= 0.001) return;
+    const invDue = partnerSaleDueAmount(sale);
+    if (invDue <= 0.001) return;
+    const alloc = roundMoney(Math.min(invDue, remainingApplied));
+    if (alloc <= 0.001) return;
+    const discountPart = roundMoney(Math.min(remainingDiscount, alloc));
+    const receivedPart = roundMoney(alloc - discountPart);
+    remainingApplied = roundMoney(remainingApplied - alloc);
+    remainingDiscount = roundMoney(Math.max(0, remainingDiscount - discountPart));
+    const beforeSnapshot = snapshotInvoiceForAudit(sale);
+
+    sale.settlements = Array.isArray(sale.settlements) ? sale.settlements : [];
+    sale.settlements.push({
+      id: 'pstl-' + Date.now() + '-' + index,
+      date: now,
+      received: receivedPart,
+      discount: discountPart,
+      applied: alloc,
+      source: 'partner_due_collection',
+      ownerUid: partnerUid,
+      ownerRole: 'Partner/Staff',
+      collectedByUid: actor.uid,
+      collectedByName: actor.name,
+      collectedByRole: actor.role
+    });
+    sale.dueCollectedReceived = roundMoney(safeNum(sale.dueCollectedReceived) + receivedPart);
+    sale.dueDiscountTotal = roundMoney(safeNum(sale.dueDiscountTotal) + discountPart);
+    sale.dueAmount = roundMoney(Math.max(0, invDue - alloc));
+    sale.paymentStatus = sale.dueAmount > 0.001 ? 'due' : 'paid';
+    sale.dueOwnerUid = partnerUid;
+    sale.dueOwnerRole = 'Partner/Staff';
+    sale.lastSettlementAt = now;
+    const collectionAudit = createInvoiceAuditEntry({
+      entityType: 'partner_sale', entityId: String(sale.docId || sale.id), invoiceNo: sale.invoiceNo,
+      ownerUid: partnerUid, ownerRole: 'Partner/Staff', partnerUid,
+      actionType: 'due_collection', convertedCashToDue: false,
+      previousValues: beforeSnapshot, newValues: snapshotInvoiceForAudit(sale)
+    });
+    sale.editHistory = (Array.isArray(sale.editHistory) ? sale.editHistory : []).concat([collectionAudit]);
+    auditEntries.push(collectionAudit);
+    touched.push(sale);
+    receipts.push(receivedPart);
+  });
+
+  if (!touched.length) return showToast('পরিশোধ রেকর্ড করা যায়নি', 'error');
+  const cashReceived = roundMoney(receipts.reduce((sum, amount) => sum + amount, 0));
+  const remainingTotal = roundMoney(list.reduce((sum, s) => sum + partnerSaleDueAmount(s), 0));
+  touched.forEach(sale => {
+    if (typeof savePartnerSaleToFirebase === 'function') savePartnerSaleToFirebase(sale);
+  });
+  auditEntries.forEach(entry => {
+    if (typeof saveAuditLogToFirebase === 'function') saveAuditLogToFirebase(entry);
+  });
+  const collectionDoc = {
+    id: 'duecol-' + partnerUid + '-' + Date.now(), type: 'due_collection', partnerUid,
+    ownerUid: partnerUid, ownerRole: 'Partner/Staff', source: 'partner_due_collection',
+    received: cashReceived, discount: roundMoney(applied - cashReceived), applied,
+    invoices: touched.map(s => s.invoiceNo || String(s.docId || s.id)),
+    saleIds: touched.map(s => String(s.docId || s.id)),
+    collectedByUid: actor.uid, collectedByName: actor.name, collectedByRole: actor.role,
+    createdAt: now
+  };
+  if (typeof savePartnerDueCollectionToFirebase === 'function') savePartnerDueCollectionToFirebase(collectionDoc);
+  if (Array.isArray(partnerSettlements)) partnerSettlements.push(collectionDoc);
+  closeDueSettlementModal();
+  renderPartnerDashboard();
+  renderPartnerDueList();
+  showToast('✓ ' + formatMoney(applied) + ' বাকি আপনার পার্টনার হিসাবে আদায় হয়েছে'
+    + (remainingTotal > 0.001 ? ' · বাকি ' + formatMoney(remainingTotal) : ' · সম্পূর্ণ পরিশোধ'));
+}
+
+/* ───────── পার্টনার নতুন বিলে কাস্টমার অটোকমপ্লিট, বাকি অ্যালার্ট ও "যোগ করুন" ───────── */
+
+function buildPartnerCustomerDirectory() {
+  const index = new Map();
+  (Array.isArray(partnerSales) ? partnerSales : []).forEach(sale => {
+    if (!sale || sale.partnerUid !== currentUserId) return;
+    const phone = String(sale.phone || '').trim();
+    const name = String(sale.customer || '').trim();
+    const key = normalizeCustomerPhone(phone);
+    if (!key) return;
+    let group = index.get(key);
+    if (!group) { group = { key, phone, names: new Map(), entries: 0 }; index.set(key, group); }
+    group.entries += 1;
+    if (name) group.names.set(name, (group.names.get(name) || 0) + 1);
+  });
+  partnerCustomerDirectory = [...index.values()].map(group => ({
+    key: group.key, phone: group.phone || group.key, entries: group.entries,
+    names: [...group.names.entries()].map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+  }));
+  return partnerCustomerDirectory;
+}
+
+function partnerSuggestListFor(input) {
+  if (!input) return null;
+  return document.getElementById(input.id === 'partnerPhone' ? 'partnerPhoneList' : 'partnerCustomerList');
+}
+
+function hidePartnerCustomerSuggestions() {
+  [['partnerCustomer', 'partnerCustomerList'], ['partnerPhone', 'partnerPhoneList']].forEach(([inputId, listId]) => {
+    const list = document.getElementById(listId);
+    const input = document.getElementById(inputId);
+    if (list) { list.hidden = true; list.replaceChildren(); }
+    if (input) { input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); }
+  });
+  partnerSuggestState = { activeInput: null, items: [], activeIndex: -1 };
+}
+
+function highlightPartnerSuggestion(list, index) {
+  const options = list ? [...list.querySelectorAll('.customer-suggest-item')] : [];
+  if (!options.length) return;
+  const next = Math.max(0, Math.min(options.length - 1, index));
+  options.forEach((option, i) => {
+    const active = i === next;
+    option.classList.toggle('active', active);
+    option.setAttribute('aria-selected', active ? 'true' : 'false');
+    if (active && partnerSuggestState.activeInput) {
+      partnerSuggestState.activeInput.setAttribute('aria-activedescendant', option.id);
+    }
+  });
+  partnerSuggestState.activeIndex = next;
+}
+
+function applyPartnerCustomerSuggestion(item) {
+  if (!item) return;
+  const nameInput = document.getElementById('partnerCustomer');
+  const phoneInput = document.getElementById('partnerPhone');
+  if (nameInput) nameInput.value = item.name || '';
+  if (phoneInput) phoneInput.value = item.phone || '';
+  hidePartnerCustomerSuggestions();
+  updatePartnerDueAlert();
+}
+
+function showPartnerCustomerSuggestions(input) {
+  if (!input) return;
+  const list = partnerSuggestListFor(input);
+  if (!list) return;
+  buildPartnerCustomerDirectory();
+  const items = collectCustomerSuggestions(partnerCustomerDirectory, input.value, input.id === 'partnerPhone');
+  if (!items.length) { hidePartnerCustomerSuggestions(); return; }
+  hidePartnerCustomerSuggestions();
+  partnerSuggestState = { activeInput: input, items, activeIndex: -1 };
+  list.innerHTML = items.map((item, index) => `
+    <div class="customer-suggest-item" role="option" id="${input.id}Suggest${index}" aria-selected="false" data-index="${index}">
+      <span class="customer-suggest-name">${escapeHtml(item.name)}</span>
+      <span class="customer-suggest-meta">📱 ${escapeHtml(item.phone)}${item.entries > 1 ? ' · ' + toBnNum(item.entries) + ' বার' : ''}</span>
+    </div>
+  `).join('');
+  list.hidden = false;
+  input.setAttribute('aria-expanded', 'true');
+}
+
+function handlePartnerSuggestionKeydown(event) {
+  const input = event.currentTarget;
+  const list = partnerSuggestListFor(input);
+  const isOpen = partnerSuggestState.activeInput === input && list && !list.hidden;
+  if (event.key === 'Escape') {
+    if (isOpen) { event.preventDefault(); hidePartnerCustomerSuggestions(); }
+    return;
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    if (!isOpen) { showPartnerCustomerSuggestions(input); return; }
+    highlightPartnerSuggestion(list, partnerSuggestState.activeIndex + 1);
+    return;
+  }
+  if (event.key === 'ArrowUp') {
+    if (!isOpen) return;
+    event.preventDefault();
+    highlightPartnerSuggestion(list, Math.max(0, partnerSuggestState.activeIndex - 1));
+    return;
+  }
+  if (event.key === 'Enter' && isOpen) {
+    const active = partnerSuggestState.items[partnerSuggestState.activeIndex];
+    if (active) { event.preventDefault(); applyPartnerCustomerSuggestion(active); }
+  }
+}
+
+function initPartnerCustomerAssist() {
+  if (partnerAssistInitialized) return;
+  const nameInput = document.getElementById('partnerCustomer');
+  const phoneInput = document.getElementById('partnerPhone');
+  if (!nameInput || !phoneInput) return;
+  partnerAssistInitialized = true;
+  [nameInput, phoneInput].forEach(input => {
+    input.setAttribute('autocomplete', 'off');
+    input.addEventListener('focus', () => showPartnerCustomerSuggestions(input));
+    input.addEventListener('input', () => {
+      showPartnerCustomerSuggestions(input);
+      updatePartnerDueAlert();
+      syncPartnerMergedDueWithInputs();
+    });
+    input.addEventListener('keydown', handlePartnerSuggestionKeydown);
+    input.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (document.activeElement !== input) hidePartnerCustomerSuggestions();
+      }, 150);
+    });
+  });
+  ['partnerCustomerList', 'partnerPhoneList'].forEach(listId => {
+    const list = document.getElementById(listId);
+    if (!list) return;
+    list.addEventListener('mousedown', event => {
+      const option = event.target && event.target.closest ? event.target.closest('.customer-suggest-item') : null;
+      if (!option) return;
+      event.preventDefault();
+      const item = partnerSuggestState.items[Number(option.dataset.index)];
+      if (item) applyPartnerCustomerSuggestion(item);
+    });
+  });
+  document.addEventListener('click', event => {
+    const host = event.target && event.target.closest ? event.target.closest('.customer-autocomplete') : null;
+    if (!host) hidePartnerCustomerSuggestions();
+  });
+  updatePartnerDueAlert();
+}
+
+function getPartnerOutstandingDueSales(name, phone, excludeId) {
+  const phoneKey = normalizeCustomerPhone(phone);
+  const nameKey = String(name || '').trim().toLowerCase();
+  if (!phoneKey && !nameKey) return [];
+  return (Array.isArray(partnerSales) ? partnerSales : []).filter(sale => {
+    if (!sale || sale.partnerUid !== currentUserId) return false;
+    if (excludeId && String(sale.docId || sale.id) === String(excludeId)) return false;
+    if (partnerSaleDueAmount(sale) <= 0.001) return false;
+    const salePhone = normalizeCustomerPhone(sale.phone);
+    const saleName = String(sale.customer || '').trim().toLowerCase();
+    const byPhone = Boolean(phoneKey && salePhone === phoneKey);
+    const byName = Boolean(nameKey && saleName === nameKey && (!phoneKey || !salePhone));
+    return byPhone || byName;
+  }).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+}
+
+function updatePartnerDueAlert() {
+  const badge = document.getElementById('partnerCustomerDueAlert');
+  if (!badge) return;
+  const nameInput = document.getElementById('partnerCustomer');
+  const phoneInput = document.getElementById('partnerPhone');
+  partnerCustomerDueInvoices = getPartnerOutstandingDueSales(
+    nameInput ? nameInput.value : '', phoneInput ? phoneInput.value : '', editingPartnerSaleId);
+  const total = roundMoney(partnerCustomerDueInvoices.reduce((sum, sale) => sum + partnerSaleDueAmount(sale), 0));
+  if (!partnerCustomerDueInvoices.length || total <= 0.001) {
+    badge.hidden = true;
+    badge.textContent = '';
+    return;
+  }
+  badge.hidden = false;
+  badge.textContent = '🔴 বাকি আছে: ' + formatMoney(total);
+}
+
+function openPartnerCustomerDuePopup() {
+  const nameInput = document.getElementById('partnerCustomer');
+  const phoneInput = document.getElementById('partnerPhone');
+  const customerName = nameInput ? nameInput.value.trim() : '';
+  const customerPhone = phoneInput ? phoneInput.value.trim() : '';
+  const list = getPartnerOutstandingDueSales(customerName, customerPhone, editingPartnerSaleId);
+  if (!list.length) return showToast('এই কাস্টমারের কোনো বাকি নেই');
+  partnerCustomerDueInvoices = list;
+  const body = document.getElementById('partnerCustomerDueBody');
+  if (body) {
+    const total = roundMoney(list.reduce((sum, sale) => sum + partnerSaleDueAmount(sale), 0));
+    body.innerHTML = `<div style="background:var(--gray-50,#f8fafc);padding:12px;border-radius:10px;margin-bottom:10px;">
+      <div style="font-weight:800;color:var(--dark);font-size:15px;">👤 ${escapeHtml(customerName || 'কাস্টমার')}</div>
+      ${customerPhone ? `<div class="due-meta">📱 ${escapeHtml(customerPhone)}</div>` : ''}
+      <div style="margin-top:6px;font-weight:800;color:#b91c1c;">মোট বাকি: ${formatMoney(total)}</div>
+      <div class="due-meta" style="color:#475569;margin-top:4px;">এই বাকি সম্পূর্ণভাবে আপনার (${escapeHtml(getCurrentActorInfo().name)}) পার্টনার হিসাবের — অন্য কোনো হিসাবের সঙ্গে মেশে না।</div>
+    </div>` + list.map(sale => {
+      const due = partnerSaleDueAmount(sale);
+      const itemNames = (Array.isArray(sale.items) ? sale.items : [])
+        .map(item => `${escapeHtml(item.name || '')} × ${toBnNum(safeNum(item.qty))}`).join(', ');
+      return `<div class="customer-history-item due" style="cursor:default;">
+        <div class="customer-history-top"><span>${escapeHtml(sale.invoiceNo || 'N/A')}</span><span class="customer-history-tag due">বাকি ${formatMoney(due)}</span></div>
+        <div class="customer-history-meta">📅 ${formatDate(sale.date)} • ⏰ ${formatTime(sale.date)}</div>
+        ${itemNames ? `<div class="customer-history-meta">🛠️ ${itemNames}</div>` : ''}
+        <div class="customer-history-meta">মোট বিল ${formatMoney(safeNum(sale.total))}${safeNum(sale.dueCollectedReceived) > 0 ? ' • জমা ' + formatMoney(safeNum(sale.dueCollectedReceived)) : ''}</div>
+      </div>`;
+    }).join('');
+  }
+  const modal = document.getElementById('partnerCustomerDueModal');
+  if (modal) modal.classList.add('active');
+}
+
+function closePartnerCustomerDuePopup() {
+  const modal = document.getElementById('partnerCustomerDueModal');
+  if (modal) modal.classList.remove('active');
+}
+
+function printPartnerCustomerDueSlip() {
+  const nameInput = document.getElementById('partnerCustomer');
+  const phoneInput = document.getElementById('partnerPhone');
+  const customer = nameInput ? nameInput.value.trim() : '';
+  const phone = phoneInput ? phoneInput.value.trim() : '';
+  const list = partnerCustomerDueInvoices.length
+    ? partnerCustomerDueInvoices
+    : getPartnerOutstandingDueSales(customer, phone, editingPartnerSaleId);
+  if (!list.length) return showToast('প্রিন্ট করার মতো কোনো বাকি নেই', 'error');
+  const payload = {
+    customer, phone,
+    total: roundMoney(list.reduce((sum, sale) => sum + partnerSaleDueAmount(sale), 0)),
+    entries: list.map(sale => ({
+      invoiceNo: sale.invoiceNo || '',
+      date: formatDate(sale.date),
+      items: (Array.isArray(sale.items) ? sale.items : []).map(item => item.name).join(', '),
+      total: roundMoney(safeNum(sale.total)),
+      due: partnerSaleDueAmount(sale)
+    }))
+  };
+  runPrint(() => generateDueSlipHTML(payload), payload, 'printPartnerCustomerDueSlip');
+}
+
+function syncPartnerMergedDueWithInputs() {
+  if (!partnerMergedDueState) return;
+  const nameInput = document.getElementById('partnerCustomer');
+  const phoneInput = document.getElementById('partnerPhone');
+  const phoneKey = normalizeCustomerPhone(phoneInput ? phoneInput.value : '');
+  const nameKey = String(nameInput ? nameInput.value : '').trim().toLowerCase();
+  const sameCustomer = partnerMergedDueState.phoneKey
+    ? phoneKey === partnerMergedDueState.phoneKey
+    : Boolean(partnerMergedDueState.nameKey && nameKey === partnerMergedDueState.nameKey);
+  if (!sameCustomer) {
+    partnerMergedDueState = null;
+    updatePartnerMergedDueBanner();
+  }
+}
+
+function updatePartnerMergedDueBanner() {
+  const banner = document.getElementById('partnerMergedDueBanner');
+  const text = document.getElementById('partnerMergedDueText');
+  if (!banner || !text) return;
+  if (!partnerMergedDueState || !Array.isArray(partnerMergedDueState.entries) || !partnerMergedDueState.entries.length) {
+    banner.hidden = true;
+    text.textContent = '';
+    return;
+  }
+  const draft = getPartnerSaleDraft();
+  text.innerHTML = `পূর্বের বাকি যোগ হয়েছে: <strong>${formatMoney(partnerMergedDueState.total)}</strong>`
+    + ` · মোট পরিশোধযোগ্য: <strong>${formatMoney(roundMoney(safeNum(draft.total) + partnerMergedDueState.total))}</strong>`;
+  banner.hidden = false;
+}
+
+function clearPartnerMergedDue() {
+  partnerMergedDueState = null;
+  updatePartnerMergedDueBanner();
+  showToast('পূর্বের বাকি এই বিল থেকে বাদ দেওয়া হয়েছে');
+}
+
+function mergePartnerDueIntoBill() {
+  const nameInput = document.getElementById('partnerCustomer');
+  const phoneInput = document.getElementById('partnerPhone');
+  const customerName = nameInput ? nameInput.value.trim() : '';
+  const customerPhone = phoneInput ? phoneInput.value.trim() : '';
+  const list = partnerCustomerDueInvoices.length
+    ? partnerCustomerDueInvoices
+    : getPartnerOutstandingDueSales(customerName, customerPhone, editingPartnerSaleId);
+  const entries = list.map(sale => ({
+    id: sale.docId || sale.id,
+    invoiceNo: sale.invoiceNo || '',
+    due: partnerSaleDueAmount(sale)
+  })).filter(entry => entry.due > 0.001);
+  if (!entries.length) {
+    closePartnerCustomerDuePopup();
+    return showToast('যোগ করার মতো কোনো বাকি নেই', 'error');
+  }
+  partnerMergedDueState = {
+    phoneKey: normalizeCustomerPhone(customerPhone),
+    nameKey: customerName.toLowerCase(),
+    total: roundMoney(entries.reduce((sum, entry) => sum + entry.due, 0)),
+    entries
+  };
+  closePartnerCustomerDuePopup();
+  calculatePartnerSale();
+  updatePartnerMergedDueBanner();
+  showToast('✓ ' + formatMoney(partnerMergedDueState.total) + ' পূর্বের বাকি এই বিলে যোগ হয়েছে');
+}
+
 function savePartnerSale(event) {
   event.preventDefault();
   const partnerUid = auth.currentUser && auth.currentUser.uid;
@@ -554,11 +1112,45 @@ function savePartnerSale(event) {
   }
   if (draft.costTotal > draft.total) return showToast('মোট কস্ট বিক্রয়মূল্যের বেশি হতে পারবে না।', 'error');
   if (draft.total <= 0) return showToast('সর্বমোট বিক্রয় শূন্যের বেশি হতে হবে।', 'error');
-  const saleId = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+
+  const existing = editingPartnerSaleId
+    ? partnerSales.find(sale => String(sale.docId || sale.id) === String(editingPartnerSaleId)) : null;
+  if (editingPartnerSaleId && !existing) return showToast('এডিট করার ইনভয়েস খুঁজে পাওয়া যায়নি।', 'error');
+  if (existing && existing.partnerUid !== partnerUid) return showToast('এই ইনভয়েস আপনার নয়।', 'error');
+  if (existing && existing.settled === true) return showToast('হস্তান্তরিত ইনভয়েস এডিট করা যাবে না।', 'error');
+  const isEdit = Boolean(existing);
+
+  // নতুন বিলে আগের নিজের বাকি যোগ করা হলে সেগুলো এখনই এই বিলে পরিশোধ হিসেবে বন্ধ হবে
+  let mergeEntries = [];
+  if (!isEdit && partnerMergedDueState && Array.isArray(partnerMergedDueState.entries)) {
+    const phoneKey = normalizeCustomerPhone(phone);
+    const sameCustomer = partnerMergedDueState.phoneKey
+      ? phoneKey === partnerMergedDueState.phoneKey
+      : partnerMergedDueState.nameKey === customer.toLowerCase();
+    if (sameCustomer) {
+      mergeEntries = partnerMergedDueState.entries
+        .map(entry => {
+          const prev = partnerSales.find(s => String(s.docId || s.id) === String(entry.id));
+          return prev && prev.partnerUid === partnerUid
+            ? { id: entry.id, invoiceNo: entry.invoiceNo, due: partnerSaleDueAmount(prev), sale: prev } : null;
+        })
+        .filter(entry => entry && entry.due > 0.001);
+    }
+  }
+  const mergedTotal = roundMoney(mergeEntries.reduce((sum, entry) => sum + entry.due, 0));
+
+  const saleId = isEdit ? String(existing.docId || existing.id) : (Date.now() + '-' + Math.random().toString(36).slice(2, 8));
+  const nowIso = new Date().toISOString();
+  const actor = getCurrentActorInfo();
+  const priorCollected = isEdit ? getPartnerSaleDueCollected(existing) : 0;
+  const payable = roundMoney(draft.total + mergedTotal);
+  const newDueAmount = paymentType === 'due' ? roundMoney(Math.max(0, payable - priorCollected)) : 0;
   const sale = {
-    id: saleId,
+    ...(isEdit ? existing : {}),
+    id: isEdit ? (existing.id || saleId) : saleId,
+    docId: saleId,
     partnerUid,
-    partnerEmail: auth.currentUser.email || '',
+    partnerEmail: (auth.currentUser && auth.currentUser.email) || '',
     customer,
     phone,
     items: draft.items,
@@ -574,23 +1166,62 @@ function savePartnerSale(event) {
     ownerShare: draft.ownerShare,
     paymentType,
     paymentStatus: paymentType === 'due' ? 'due' : 'paid',
-    dueAmount: paymentType === 'due' ? draft.total : 0,
+    dueAmount: newDueAmount,
+    dueOwnerUid: partnerUid,
+    dueOwnerRole: 'Partner/Staff',
     cashBalanceApplied: paymentType === 'cash',
-    invoiceNo: 'P-' + saleId,
-    date: new Date().toISOString(),
+    mergedDueTotal: mergedTotal,
+    mergedDueEntries: mergeEntries.map(entry => ({ id: entry.id, invoiceNo: entry.invoiceNo, amount: entry.due })),
+    invoiceNo: isEdit && existing.invoiceNo ? existing.invoiceNo : ('P-' + saleId),
+    date: isEdit && existing.date ? existing.date : nowIso,
     settled: false,
-    createdAt: new Date().toISOString()
+    createdAt: isEdit && existing.createdAt ? existing.createdAt : nowIso,
+    createdByUid: isEdit && existing.createdByUid ? existing.createdByUid : partnerUid,
+    createdByName: isEdit && existing.createdByName ? existing.createdByName : actor.name,
+    createdByRole: 'Partner/Staff'
   };
-  const dueCreditor = paymentType === 'due' ? {
+  if (isEdit) sale.updatedAt = nowIso;
+
+  const existingWasDue = Boolean(existing && (existing.paymentType === 'due' || existing.paymentStatus === 'due'));
+  const convertedCashToDue = Boolean(isEdit && existing && !existingWasDue && paymentType === 'due');
+  let auditEntryToSave = null;
+  if (isEdit) {
+    auditEntryToSave = createInvoiceAuditEntry({
+      entityType: 'partner_sale',
+      entityId: saleId,
+      invoiceNo: sale.invoiceNo,
+      ownerUid: partnerUid,
+      ownerRole: 'Partner/Staff',
+      partnerUid: partnerUid,
+      actionType: convertedCashToDue ? 'cash_to_due' : 'edit',
+      convertedCashToDue: convertedCashToDue,
+      previousValues: snapshotInvoiceForAudit(existing),
+      newValues: snapshotInvoiceForAudit(sale)
+    });
+    sale.editHistory = (Array.isArray(existing.editHistory) ? existing.editHistory : []).concat([auditEntryToSave]);
+    sale.lastEditedAt = nowIso;
+  } else {
+    sale.editHistory = [];
+  }
+
+  const oldCash = isEdit && existing.paymentType === 'cash'
+    ? Number((safeNum(existing.total) - safeNum(existing.partnerShare)).toFixed(2)) : 0;
+  const newCash = paymentType === 'cash'
+    ? Number((safeNum(draft.total) - safeNum(draft.partnerShare)).toFixed(2)) : 0;
+  const cashDelta = isEdit ? Number((newCash - oldCash).toFixed(2)) : newCash;
+
+  const dueCreditor = (!isEdit && paymentType === 'due') ? {
     id: Date.now(),
     name: customer,
-    taken: draft.total,
+    taken: payable,
     paid: 0,
-    due: draft.total,
+    due: payable,
     date: sale.date,
     source: 'pos_sale',
     sourcePartnerSaleId: saleId,
-    invoiceNo: sale.invoiceNo
+    invoiceNo: sale.invoiceNo,
+    dueOwnerUid: partnerUid,
+    dueOwnerRole: 'Partner/Staff'
   } : null;
   if (dueCreditor) sale.dueLedgerId = dueCreditor.id;
   try {
@@ -598,17 +1229,63 @@ function savePartnerSale(event) {
     if (!navigator.onLine) {
       return showToast('ইন্টারনেট সংযোগ নেই! আপনার হিসাব বা সেলস ক্লাউডে সিঙ্ক করার জন্য ইন্টারনেট সংযোগ প্রয়োজন।', 'error');
     }
-    const cashDelta = paymentType === 'cash'
-      ? Number((safeNum(draft.total) - safeNum(draft.partnerShare)).toFixed(2)) : 0;
     const applySaleWrites = (batch) => {
       batch.set(getPartnerSalesRef().doc(saleId), sale);
+      // নগদ → বাকি রূপান্তরে পূর্বের ক্যাশ অবদান ফেরত কাটা হয় (cashDelta নেগেটিভ); বাকি→নগদে যোগ হয়
       batch.update(getBusinessRef(), {
         operationalCashBalance: firebase.firestore.FieldValue.increment(cashDelta),
         lastLedgerId: saleId,
         lastLedgerType: 'partner_sale',
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso
       });
       if (dueCreditor) batch.set(getCreditorsRef().doc(String(dueCreditor.id)), dueCreditor);
+      mergeEntries.forEach((entry, index) => {
+        const prev = entry.sale;
+        const prevCash = paymentType === 'cash';
+        const prevBefore = snapshotInvoiceForAudit(prev);
+        prev.dueOwnerUid = partnerUid;
+        prev.dueOwnerRole = 'Partner/Staff';
+        prev.settlements = Array.isArray(prev.settlements) ? prev.settlements : [];
+        prev.settlements.push({
+          id: 'pmerge-' + Date.now() + '-' + index,
+          date: nowIso,
+          received: prevCash ? entry.due : 0,
+          discount: 0,
+          applied: entry.due,
+          source: prevCash ? 'partner_merged_cash' : 'partner_merged_transfer',
+          intoInvoiceNo: sale.invoiceNo,
+          ownerUid: partnerUid,
+          ownerRole: 'Partner/Staff',
+          collectedByUid: actor.uid,
+          collectedByName: actor.name,
+          collectedByRole: actor.role
+        });
+        prev.dueAmount = 0;
+        prev.paymentStatus = 'paid';
+        prev.mergedIntoInvoiceNo = sale.invoiceNo;
+        prev.lastSettlementAt = nowIso;
+        if (prevCash) prev.dueCollectedReceived = roundMoney(safeNum(prev.dueCollectedReceived) + entry.due);
+        const mergeAudit = createInvoiceAuditEntry({
+          entityType: 'partner_sale', entityId: String(prev.docId || prev.id), invoiceNo: prev.invoiceNo,
+          ownerUid: partnerUid, ownerRole: 'Partner/Staff', partnerUid,
+          actionType: prevCash ? 'due_collection' : 'due_transfer', convertedCashToDue: false,
+          previousValues: prevBefore, newValues: snapshotInvoiceForAudit(prev)
+        });
+        prev.editHistory = (Array.isArray(prev.editHistory) ? prev.editHistory : []).concat([mergeAudit]);
+        prev.lastEditedAt = nowIso;
+        batch.set(getPartnerSalesRef().doc(String(prev.docId || prev.id)), prev, { merge: true });
+        batch.set(getAuditLogsRef().doc(mergeAudit.id), mergeAudit);
+        if (prevCash) {
+          batch.set(getBusinessRef().collection('settlements').doc('duecol-' + partnerUid + '-' + Date.now() + '-' + index), {
+            id: 'duecol-' + partnerUid + '-' + Date.now() + '-' + index,
+            type: 'due_collection', partnerUid, ownerUid: partnerUid, ownerRole: 'Partner/Staff',
+            source: 'partner_merge', received: entry.due, discount: 0, applied: entry.due,
+            invoices: [prev.invoiceNo || ''], saleIds: [String(prev.docId || prev.id)],
+            collectedByUid: actor.uid, collectedByName: actor.name, collectedByRole: actor.role,
+            createdAt: nowIso
+          });
+        }
+      });
     };
     // প্রতিবার নতুন ব্যাচ তৈরি হয় — টোকেন রিফ্রেশের পর রিট্রাইও কাজ করবে
     trackFirestoreWrite(() => {
@@ -616,18 +1293,40 @@ function savePartnerSale(event) {
       applySaleWrites(batch);
       return batch.commit();
     }, 'পার্টনার বিক্রয়');
+    if (auditEntryToSave) {
+      if (typeof saveAuditLogToFirebase === 'function') saveAuditLogToFirebase(auditEntryToSave);
+    }
+    if (isEdit) {
+      const idx = partnerSales.findIndex(s => String(s.docId || s.id) === saleId);
+      if (idx >= 0) partnerSales[idx] = { ...sale }; else partnerSales.unshift({ ...sale });
+    } else {
+      partnerSales.unshift({ ...sale });
+    }
+    mergeEntries.forEach(entry => {
+      const idx = partnerSales.findIndex(s => String(s.docId || s.id) === String(entry.id));
+      if (idx >= 0) partnerSales[idx] = { ...entry.sale };
+    });
     if (dueCreditor) {
       creditors.unshift(dueCreditor);
       saveCreditors();
     }
     businessCashBalance = Math.max(0, Number((safeNum(businessCashBalance) + cashDelta).toFixed(2)));
+    editingPartnerSaleId = null;
+    partnerMergedDueState = null;
     document.getElementById('partnerSaleForm').reset();
     document.getElementById('partnerItemsContainer').replaceChildren();
     addPartnerSaleItem();
     calculatePartnerSale();
-    showToast(paymentType === 'due'
-      ? 'বাকি বিক্রয় সংরক্ষিত হয়েছে · পাওনাদার লেজারে যোগ হয়েছে'
-      : 'নগদ বিক্রয় সংরক্ষিত হয়েছে · ক্যাশ ব্যালেন্স আপডেট হচ্ছে');
+    updatePartnerSaleEditUi();
+    updatePartnerMergedDueBanner();
+    renderPartnerDashboard();
+    showToast(isEdit
+      ? (convertedCashToDue
+        ? '✓ ইনভয়েস আপডেট হয়েছে · নগদ থেকে বাকিতে রূপান্তরিত (অডিট লগে সংরক্ষিত)'
+        : '✓ ইনভয়েস আপডেট হয়েছে · অডিট লগে সংরক্ষিত')
+      : (paymentType === 'due'
+        ? 'বাকি বিক্রয় সংরক্ষিত হয়েছে · আপনার বাকির হিসাবে যোগ হয়েছে'
+        : 'নগদ বিক্রয় সংরক্ষিত হয়েছে · ক্যাশ ব্যালেন্স আপডেট হচ্ছে'));
   } catch (error) {
     showFirestoreOperationError(error, 'বিক্রয় সংরক্ষণ হয়নি');
   }
@@ -720,6 +1419,10 @@ function attachAdminManagementListeners() {
       adminSettlements = snapshot.docs.map(doc => ({ docId: doc.id, ...doc.data() }));
       renderAdminManagement();
     }, error => handleFirestoreSyncError('পার্টনার সেটেলমেন্ট', error)),
+    getBusinessRef().collection('audit_logs').onSnapshot(snapshot => {
+      adminAuditLogs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      renderAdminManagement();
+    }, error => handleFirestoreSyncError('অডিট লগ', error)),
     getBusinessRef().onSnapshot(snapshot => {
       if (snapshot.exists) businessCashBalance = Math.max(0, safeNum(snapshot.data().operationalCashBalance));
       renderAdminManagement();
@@ -873,17 +1576,20 @@ function buildPartnerSaleTxn(sale, fallbackPercent = 40, meta = {}) {
     : items.reduce((sum, item) => sum + item.costTotal, 0)).toFixed(2));
   const hasNetProfit = sale.netProfit !== undefined && sale.netProfit !== null && sale.netProfit !== '';
   const netProfit = Math.max(0, Number((hasNetProfit ? safeNum(sale.netProfit) : total - costTotal).toFixed(2)));
-  const rawDue = sale.dueAmount !== undefined && sale.dueAmount !== null && sale.dueAmount !== ''
-    ? safeNum(sale.dueAmount)
+  const hasStoredDue = sale.dueAmount !== undefined && sale.dueAmount !== null && sale.dueAmount !== '';
+  const rawDue = hasStoredDue ? safeNum(sale.dueAmount)
     : (sale.paymentType === 'due' || sale.paymentStatus === 'due' ? total : 0);
   const dueAmount = Math.max(0, Number(rawDue.toFixed(2)));
-  const isDue = dueAmount > 0.001 || sale.paymentType === 'due' || sale.paymentStatus === 'due';
+  const isDue = dueAmount > 0.001 || (!hasStoredDue && (sale.paymentType === 'due' || sale.paymentStatus === 'due'));
   const paymentLabel = isDue
     ? 'বাকি ' + formatMoney(dueAmount > 0.001 ? dueAmount : total)
     : 'নগদ';
   const settled = Boolean(meta.settled);
   return {
     key: String(sale.docId || sale.id || sale.invoiceNo || [sale.date, sale.customer || ''].join('|')),
+    docId: String(sale.docId || sale.id || sale.invoiceNo || ''),
+    editHistory: Array.isArray(sale.editHistory) ? sale.editHistory : [],
+    dueCollectedReceived: getPartnerSaleDueCollected(sale),
     customer: sale.customer || '',
     phone: sale.phone || '',
     invoiceNo: sale.invoiceNo || '',
@@ -905,6 +1611,9 @@ function computePartnerRecordData(member, selectedDate) {
   const settledExpenses = new Set(memberSettlements.flatMap(settlement => settlement.expenseIds || []));
   const unsettledSales = sales.filter(sale => !settledSales.has(sale.docId)
     && sale.paymentType !== 'due' && safeNum(sale.dueAmount) <= 0);
+  // এই পার্টনারের নিজের বাকি থেকে আদায়ப்பட்ட টাকাও তার হস্তান্তর হিসাবে ধরা হয়
+  const dueCollectedSales = sales.filter(sale =>
+    !settledSales.has(sale.docId) && getPartnerSaleDueCollected(sale) > 0.001);
   const unsettledExpenses = expensesForPartner.filter(expense => !settledExpenses.has(expense.docId));
   const allSalesAmount = sales.reduce((sum, sale) => sum + safeNum(sale.total), 0);
   const partnerProfitEarned = Number(sales.reduce((sum, sale) =>
@@ -915,6 +1624,8 @@ function computePartnerRecordData(member, selectedDate) {
   const pending = Number(Math.max(0,
     unsettledSales.reduce((sum, sale) =>
       sum + safeNum(sale.total) - calculatePartnerProfitShares(sale, sharePercent).partnerShare, 0)
+    + dueCollectedSales.reduce((sum, sale) =>
+      sum + getPartnerSaleDueCollected(sale) - getPartnerSaleDueCollectedPartnerShare(sale, sharePercent), 0)
     - unsettledExpenses.reduce((sum, expense) => sum + safeNum(expense.amount), 0)).toFixed(2));
   const itemCount = sales.reduce((sum, sale) =>
     sum + (sale.items || []).reduce((count, item) => count + safeNum(item.qty), 0), 0);
@@ -931,9 +1642,13 @@ function computePartnerRecordData(member, selectedDate) {
     && sale.paymentType !== 'due' && safeNum(sale.dueAmount) <= 0);
   const memberDateUnsettledExpenses = expensesForPartner.filter(expense => localDateKey(expense.date) === dateKey
     && !settledExpenses.has(expense.docId));
+  const memberDateDueCollected = memberDateSales.filter(sale =>
+    !settledSales.has(sale.docId) && getPartnerSaleDueCollected(sale) > 0.001);
   const memberDateHandoverDue = Number(Math.max(0,
     memberDateUnsettledSales.reduce((sum, sale) =>
       sum + safeNum(sale.total) - calculatePartnerProfitShares(sale, sharePercent).partnerShare, 0)
+    + memberDateDueCollected.reduce((sum, sale) =>
+      sum + getPartnerSaleDueCollected(sale) - getPartnerSaleDueCollectedPartnerShare(sale, sharePercent), 0)
     - memberDateUnsettledExpenses.reduce((sum, expense) => sum + safeNum(expense.amount), 0)).toFixed(2));
   const dateTransactions = memberDateSales.map(sale => buildPartnerSaleTxn(sale, sharePercent, {
     settled: settledSales.has(sale.docId)
@@ -949,11 +1664,13 @@ function computePartnerRecordData(member, selectedDate) {
 }
 
 // ইনভয়েস-লিস্টের মতো এক সারি — ক্লিক করলে পপআপ মডালে আইটেমওয়ারি বিবরণ খোলে
-function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '', waFnName = '', printFnName = '') {
+function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '', waFnName = '', printFnName = '', editFnName = '') {
   const waCall = waFnName ? `${waFnName}(${index})` : '';
   const printCall = printFnName ? `${printFnName}(${index})` : '';
+  const editCall = editFnName ? `${editFnName}(${index})` : '';
   const actions = [];
   if (waCall) actions.push(`<button type="button" style="background:#25d366;color:white;" onclick="event.stopPropagation();${waCall}">📱 WhatsApp</button>`);
+  if (editCall) actions.push(`<button type="button" style="background:#f59e0b;color:white;" onclick="event.stopPropagation();${editCall}">✏️ এডিট</button>`);
   if (printCall) actions.push(`<button type="button" style="background:#3b82f6;color:white;" onclick="event.stopPropagation();${printCall}">🖨️ প্রিন্ট</button>`);
   return `<div class="invoice-item partner-ledger-row" role="button" tabindex="0" onclick="${openFnName}(${index})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();${openFnName}(${index});}">
     <div class="top">
@@ -1096,6 +1813,8 @@ function buildPartnerTxnModalHtml(txn) {
         <span>${escapeHtml(txn.invoiceNo || 'N/A')} • 📅 ${formatDate(txn.date)}${txn.date ? ' • ⏰ ' + formatTime(txn.date) : ''}${txn.phone ? ' • 📱 ' + escapeHtml(txn.phone) : ''}</span>
       </div>
       <span class="ptxn-status ${txn.isDue ? 'due' : 'paid'}">${txn.paymentLabel}</span>
+      ${Array.isArray(txn.editHistory) && txn.editHistory.length
+        ? buildInvoiceEditBadges({ editHistory: txn.editHistory }) : ''}
     </div>
     <div class="ptxn-section">
       <div class="ptxn-section-title">আইটেম তালিকা</div>
@@ -1117,7 +1836,8 @@ function buildPartnerTxnModalHtml(txn) {
         <div class="ptxn-row"><span class="ptxn-label">মালিকের অংশ</span><span class="ptxn-value">${formatMoney(txn.ownerShare)}</span></div>
         <div class="ptxn-row"><span class="ptxn-label">হস্তান্তর অবস্থা</span><span class="ptxn-value">${txn.handoverLabel}</span></div>
       </div>
-    </div>`;
+    </div>
+    ${buildInvoiceAuditHtml(txn.editHistory)}`;
 }
 
 function openPartnerTxnModal(index) {
@@ -1127,6 +1847,7 @@ function openPartnerTxnModal(index) {
   if (!body) return;
   activePartnerTxnWhatsApp = txn;
   body.innerHTML = buildPartnerTxnModalHtml(txn);
+  setPartnerTxnEditButton(txn);
   const modal = document.getElementById('partnerTxnModal');
   if (modal) modal.classList.add('active');
 }
@@ -1138,8 +1859,23 @@ function openPartnerHistoryTxn(index) {
   if (!body) return;
   activePartnerTxnWhatsApp = txn;
   body.innerHTML = buildPartnerTxnModalHtml(txn);
+  setPartnerTxnEditButton(txn);
   const modal = document.getElementById('partnerTxnModal');
   if (modal) modal.classList.add('active');
+}
+
+function setPartnerTxnEditButton(txn) {
+  const btn = document.getElementById('partnerTxnEditBtn');
+  if (!btn) return;
+  const canEdit = Boolean(currentAccess && currentAccess.role === 'Partner/Staff'
+    && txn && txn.docId && !txn.settled);
+  btn.hidden = !canEdit;
+}
+
+function editActivePartnerInvoice() {
+  const txn = activePartnerTxnWhatsApp;
+  if (!txn) return;
+  editPartnerSale(txn.docId || txn.key);
 }
 
 function closePartnerTxnModal() {
@@ -1194,6 +1930,34 @@ function requestPartnerLedgerDate() {
 function onPartnerLedgerDateChange(value) {
   partnerDetailState.date = value || '';
   renderPartnerLedgerResult();
+}
+
+function buildPartnerAuditSectionHtml(uid) {
+  const logs = (Array.isArray(adminAuditLogs) ? adminAuditLogs : [])
+    .filter(log => log && (log.partnerUid === uid || log.ownerUid === uid))
+    .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+  // পুরোনো ডেটার জন্য partner_sales ডকের editHistory থেকেও দেখানো হয়
+  const seen = new Set(logs.map(log => String(log.id || (log.entityId + '|' + log.timestamp))));
+  (Array.isArray(adminPartnerSales) ? adminPartnerSales : []).forEach(sale => {
+    if (!sale || sale.partnerUid !== uid) return;
+    (Array.isArray(sale.editHistory) ? sale.editHistory : []).forEach(entry => {
+      if (!entry) return;
+      const key = String(entry.id || (entry.entityId + '|' + entry.timestamp));
+      if (seen.has(key)) return;
+      seen.add(key);
+      logs.push({ ...entry, entityId: entry.entityId || sale.docId || sale.id, invoiceNo: entry.invoiceNo || sale.invoiceNo || '' });
+    });
+  });
+  logs.sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+  const convertedCount = logs.filter(log => log && (log.convertedCashToDue || log.actionType === 'cash_to_due')).length;
+  return `<div class="partner-ledger-box partner-audit-box">
+    <div class="partner-ledger-head">
+      <div><strong>📜 অডিট লগ — এডিট ও নগদ→বাকি রূপান্তর</strong><span>${toBnNum(logs.length)}টি এন্ট্রি · নগদ থেকে বাকিতে রূপান্তর ${toBnNum(convertedCount)}টি</span></div>
+    </div>
+    ${logs.length
+      ? buildInvoiceAuditHtml(logs.slice(0, 40))
+      : '<div class="partner-ledger-empty">এই পার্টনারের কোনো এডিট বা রূপান্তরের রেকর্ড নেই</div>'}
+  </div>`;
 }
 
 function renderPartnerDetail(uid) {
@@ -1270,6 +2034,7 @@ function renderPartnerDetail(uid) {
       </div>
       <div id="partnerLedgerResult"></div>
     </div>
+    ${buildPartnerAuditSectionHtml(safeUid)}
     <div class="role-actions partner-detail-actions">
       <button type="button" ${disabled} onclick="markPartnerPaid('${safeUid}')">বুঝে পেলাম / Mark as Paid</button>
       <button type="button" class="mini-btn del delete-partner-button" data-partner-uid="${safeUid}" data-challenge="${challengeText}" ${deletingPartnerIds.has(member.uid) ? 'disabled' : ''}>ডিলিট পার্টনার</button>

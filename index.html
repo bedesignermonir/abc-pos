@@ -4063,16 +4063,34 @@
               <div class="card">
                 <div class="card-header">
                   <div class="icon-box">🛒</div>
-                  <h2>নতুন বিল তৈরি করুন</h2>
+                  <h2 id="partnerSaleFormTitle">নতুন বিল তৈরি করুন</h2>
                 </div>
                 <form id="partnerSaleForm" class="role-form" onsubmit="savePartnerSale(event)">
-            <label>কাস্টমারের নাম<input id="partnerCustomer" required maxlength="120"></label>
-            <label>ফোন নম্বর<input id="partnerPhone" maxlength="40"></label>
+            <div class="form-row">
+              <div class="form-group customer-autocomplete" style="margin:0;">
+                <label for="partnerCustomer">👤 কাস্টমারের নাম</label>
+                <input id="partnerCustomer" required maxlength="120" placeholder="যেমনঃ রহিম সাহেব"
+                  autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                  aria-controls="partnerCustomerList" aria-haspopup="listbox">
+                <div class="customer-suggest" id="partnerCustomerList" role="listbox"
+                  aria-label="আগের কাস্টমারের নাম" hidden></div>
+              </div>
+              <div class="form-group customer-autocomplete" style="margin:0;">
+                <label for="partnerPhone">📱 ফোন (WhatsApp)</label>
+                <input id="partnerPhone" maxlength="40" placeholder="০১৭XXXXXXXX"
+                  autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                  aria-controls="partnerPhoneList" aria-haspopup="listbox">
+                <div class="customer-suggest" id="partnerPhoneList" role="listbox"
+                  aria-label="ফোন নম্বর অনুযায়ী কাস্টমার" hidden></div>
+              </div>
+            </div>
             <div class="payment-type-control" role="group" aria-label="পেমেন্টের ধরন">
               <label class="payment-type-option"><input type="radio" name="partnerPaymentType" value="cash" checked> নগদ
                 (Cash)</label>
               <label class="payment-type-option"><input type="radio" name="partnerPaymentType" value="due"> বাকি
                 (Due)</label>
+              <button type="button" class="due-alert-badge" id="partnerCustomerDueAlert" hidden aria-live="polite"
+                onclick="openPartnerCustomerDuePopup()" title="এই কাস্টমারের আগের বাকির বিবরণ দেখুন">বাকি আছে: ৳০</button>
             </div>
             <div class="partner-items-heading"><span>আইটেম</span><span>পরিমাণ</span><span>বিক্রয় মূল্য</span><span>কস্ট
                 / ইউনিট</span><span>মোট</span><span></span></div>
@@ -4093,7 +4111,14 @@
               <div><span>মালিকের লাভের ভাগ</span><strong id="partnerSaleOwnerShare">৳০</strong></div>
               <div class="partner-sale-total"><span>সর্বমোট</span><strong id="partnerSaleGrandTotal">৳০</strong></div>
             </div>
-            <button type="submit" class="partner-save-sale">বিক্রি সংরক্ষণ</button>
+            <div class="merged-due-banner" id="partnerMergedDueBanner" hidden>
+              <span id="partnerMergedDueText"></span>
+              <button type="button" onclick="clearPartnerMergedDue()">বাদ দিন</button>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="submit" id="partnerSaleSubmitBtn" class="partner-save-sale">বিক্রি সংরক্ষণ</button>
+              <button type="button" id="partnerCancelEditBtn" class="btn btn-reset" hidden onclick="cancelPartnerSaleEdit()">এডিট বাতিল</button>
+            </div>
                 </form>
               </div>
             </div>
@@ -4933,8 +4958,23 @@
       <div id="partnerTxnBody"></div>
       <div class="action-btns-3 partner-txn-actions" style="margin-top:15px;">
         <button type="button" class="btn btn-whatsapp" onclick="sendActivePartnerTxnWhatsApp()">📱 WhatsApp</button>
+        <button type="button" class="btn btn-print" id="partnerTxnEditBtn" hidden onclick="editActivePartnerInvoice()">✏️ এডিট</button>
         <button type="button" class="btn btn-print" onclick="printActivePartnerTxn()">🖨️ প্রিন্ট</button>
         <button type="button" class="btn btn-reset" onclick="closePartnerTxnModal()">বন্ধ</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="partnerCustomerDueModal" role="dialog" aria-modal="true" aria-labelledby="partnerCustomerDueTitle">
+    <div class="modal-content" style="max-width:520px;">
+      <button type="button" class="modal-close-button" onclick="closePartnerCustomerDuePopup()" aria-label="বন্ধ করুন"
+        title="বন্ধ করুন">×</button>
+      <h2 id="partnerCustomerDueTitle">🔴 আগের বাকির বিবরণ (আপনার পার্টনার হিসাব)</h2>
+      <div id="partnerCustomerDueBody"></div>
+      <div class="action-btns-3" style="margin-top:12px;">
+        <button type="button" class="btn btn-print" onclick="printPartnerCustomerDueSlip()">🖨️ প্রিন্ট</button>
+        <button type="button" class="btn btn-save" onclick="mergePartnerDueIntoBill()">➕ যোগ করুন</button>
+        <button type="button" class="btn btn-reset" onclick="closePartnerCustomerDuePopup()">বন্ধ</button>
       </div>
     </div>
   </div>
@@ -4948,14 +4988,14 @@
     </div>
   </div>
 
-    <script src="./js/utils.js?v=20261225d"></script>
-  <script src="./js/firebase-service.js?v=20261225d"></script>
-  <script src="./js/auth.js?v=20261225d"></script>
-  <script src="./js/dashboard.js?v=20261225d"></script>
-  <script src="./js/pos.js?v=20261225d"></script>
-  <script src="./js/finance.js?v=20261225d"></script>
-  <script src="./js/partner.js?v=20261225d"></script>
-  <script src="./js/app.js?v=20261225d"></script>
+    <script src="./js/utils.js?v=20261225e"></script>
+  <script src="./js/firebase-service.js?v=20261225e"></script>
+  <script src="./js/auth.js?v=20261225e"></script>
+  <script src="./js/dashboard.js?v=20261225e"></script>
+  <script src="./js/pos.js?v=20261225e"></script>
+  <script src="./js/finance.js?v=20261225e"></script>
+  <script src="./js/partner.js?v=20261225e"></script>
+  <script src="./js/app.js?v=20261225e"></script>
 </body>
 
 </html>

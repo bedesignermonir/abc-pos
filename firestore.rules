@@ -90,6 +90,26 @@ service cloud.firestore {
               : 0));
     }
 
+    // পার্টনারের নিজের আগের বিক্রয় এডিট/নগদ↔বাকি রূপান্তরে অপারেশনাল ক্যাশের পরিবর্তন যাচাই
+    function matchingSaleUpdateLedger(tenantId) {
+      let salePath = /databases/$(database)/documents/businesses/$(tenantId)/partner_sales/$(request.resource.data.lastLedgerId);
+      return request.resource.data.lastLedgerType == 'partner_sale'
+        && exists(salePath)
+        && existsAfter(salePath)
+        && get(salePath).data.get('partnerUid', '') == request.auth.uid
+        && getAfter(salePath).data.get('partnerUid', '') == request.auth.uid
+        && getAfter(salePath).data.get('settled', false) == false
+        && approxEq(
+          safeNum(request.resource.data.get('operationalCashBalance', 0)),
+          safeNum(resource.data.get('operationalCashBalance', 0))
+            + (getAfter(salePath).data.get('paymentType', '') == 'cash'
+              ? safeNum(getAfter(salePath).data.get('total', 0)) - safeNum(getAfter(salePath).data.get('partnerShare', 0))
+              : 0)
+            - (get(salePath).data.get('paymentType', '') == 'cash'
+              ? safeNum(get(salePath).data.get('total', 0)) - safeNum(get(salePath).data.get('partnerShare', 0))
+              : 0));
+    }
+
     function matchingExpenseLedger(tenantId) {
       let expensePath = /databases/$(database)/documents/businesses/$(tenantId)/partner_expenses/$(request.resource.data.lastLedgerId);
       return request.resource.data.lastLedgerType == 'partner_expense'
@@ -162,7 +182,7 @@ service cloud.firestore {
           && request.resource.data.get('lastLedgerType', '') in ['partner_sale', 'partner_expense']
           && request.resource.data.get('lastLedgerId', '') is string
           && request.resource.data.lastLedgerId.size() > 0
-          && (matchingSaleLedger(tenantId) || matchingExpenseLedger(tenantId)));
+          && (matchingSaleLedger(tenantId) || matchingSaleUpdateLedger(tenantId) || matchingExpenseLedger(tenantId)));
 
       match /members/{memberId} {
         allow read: if isMasterAdmin() || canManageTenant()
@@ -178,9 +198,21 @@ service cloud.firestore {
           && request.resource.data.get('settled', false) == false
           && request.resource.data.get('total', 0) is number
           && request.resource.data.get('partnerShare', 0) is number;
-        allow update, delete: if canManageTenant()
-          || (isActivePartner(tenantId) && resource.data.get('partnerUid', '') == request.auth.uid
-            && resource.data.get('settled', false) == false);
+        // পার্টনার শুধু নিজের unsettled বিল এডিট/রূপান্তর করতে পারে ও অডিট এন্ট্রি যোগ করতে পারে;
+        // মালিকানা (partnerUid/settled/dueOwner) বদলানো বা অন্য পার্টনারের ডকে লেখা যায় না
+        allow update: if canManageTenant()
+          || (isActivePartner(tenantId)
+            && resource.data.get('partnerUid', '') == request.auth.uid
+            && request.resource.data.get('partnerUid', '') == request.auth.uid
+            && resource.data.get('settled', false) == false
+            && request.resource.data.get('settled', false) == false
+            && request.resource.data.get('dueOwnerUid', '') == request.auth.uid
+            && request.resource.data.get('dueOwnerRole', '') == 'Partner/Staff'
+            && request.resource.data.get('editHistory', []) is list
+            && request.resource.data.get('editHistory', []).size() > 0
+            && request.resource.data.get('editHistory', []).size() >= resource.data.get('editHistory', []).size());
+        // পার্টনার ইনভয়েস ডিলিট করতে পারবে না — শুধু অ্যাডমিন/মাস্টার অ্যাডমিন
+        allow delete: if canManageTenant();
       }
 
       match /partner_expenses/{expenseId} {
@@ -199,7 +231,34 @@ service cloud.firestore {
       match /settlements/{settlementId} {
         allow read: if canManageTenant()
           || (isActivePartner(tenantId) && resource.data.get('partnerUid', '') == request.auth.uid);
-        allow create, update, delete: if canManageTenant();
+        // পার্টনার শুধু নিজের বাকি আদায়ের (due_collection) রেকর্ড তৈরি করতে পারে
+        allow create: if canManageTenant()
+          || (isActivePartner(tenantId)
+            && request.resource.data.get('type', '') == 'due_collection'
+            && request.resource.data.get('partnerUid', '') == request.auth.uid
+            && request.resource.data.get('ownerUid', '') == request.auth.uid
+            && request.resource.data.get('ownerRole', '') == 'Partner/Staff'
+            && request.resource.data.get('collectedByUid', '') == request.auth.uid);
+        allow update, delete: if canManageTenant();
+      }
+
+      // অডিট লগ: পার্টনার শুধু নিজের তৈরি এন্ট্রি পড়তে/তৈরি করতে পারে; বদলানো/মোছা যায় না
+      match /audit_logs/{logId} {
+        allow read: if canManageTenant()
+          || (isActivePartner(tenantId)
+            && resource.data.get('editedByUid', '') == request.auth.uid
+            && resource.data.get('ownerUid', '') == request.auth.uid);
+        allow create: if canManageTenant()
+          || (isActivePartner(tenantId)
+            && request.resource.data.get('editedByUid', '') == request.auth.uid
+            && request.resource.data.get('editedByRole', '') == 'Partner/Staff'
+            && request.resource.data.get('ownerUid', '') == request.auth.uid
+            && request.resource.data.get('ownerRole', '') == 'Partner/Staff'
+            && request.resource.data.get('partnerUid', '') == request.auth.uid
+            && request.resource.data.get('entityType', '') == 'partner_sale'
+            && request.resource.data.get('convertedCashToDue', false) is bool
+            && request.resource.data.get('timestamp', '') is string);
+        allow update, delete: if canManageTenant();
       }
     }
   }

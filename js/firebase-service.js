@@ -722,6 +722,25 @@ function deleteInvoiceFromFirebase(id) {
   return trackFirestoreWrite(() => getSalesRef().doc(String(id)).delete(), 'ইনভয়েস মুছে ফেলা');
 }
 
+function getAuditLogsRef() { return getBusinessRef().collection('audit_logs'); }
+
+function saveAuditLogToFirebase(log) {
+  if (!log || !log.id) return false;
+  return trackFirestoreWrite(() => getAuditLogsRef().doc(String(log.id)).set(log), 'অডিট লগ');
+}
+
+function savePartnerSaleToFirebase(sale) {
+  if (!sale) return false;
+  const docId = sale.docId || sale.id;
+  if (!docId) return false;
+  return trackFirestoreWrite(() => getPartnerSalesRef().doc(String(docId)).set(sale, { merge: true }), 'পার্টনার বিক্রয়');
+}
+
+function savePartnerDueCollectionToFirebase(collectionDoc) {
+  if (!collectionDoc || !collectionDoc.id) return false;
+  return trackFirestoreWrite(() => getBusinessRef().collection('settlements').doc(String(collectionDoc.id)).set(collectionDoc), 'পার্টনার বাকি আদায়');
+}
+
 function saveCreditorToFirebase(creditor) {
   return trackFirestoreWrite(() => getCreditorsRef().doc(String(creditor.id)).set(creditor, { merge: true }), 'পাওনাদার');
 }
