@@ -1266,10 +1266,21 @@ function generateWhatsAppMessage(inv) {
   return msg;
 }
 
+function findInvoiceForWhatsApp(id) {
+  const inv = invoices.find(i => String(i.id) === String(id));
+  if (inv) return inv;
+  // পার্টনার অ্যাকাউন্টে ইনভয়েস তালিকা partnerSales থেকে আসে — একই বিল্ডার দিয়ে পাঠানো হয়
+  if (Array.isArray(partnerSales) && typeof buildPartnerWhatsAppInvoiceFromSale === 'function') {
+    const sale = partnerSales.find(item => String(item.docId || item.id) === String(id));
+    if (sale) return buildPartnerWhatsAppInvoiceFromSale(sale);
+  }
+  return null;
+}
+
 function resendWhatsApp() {
-  if (!currentInvoiceId) return;
-  const inv = invoices.find(i => String(i.id) === String(currentInvoiceId));
-  if (!inv) return;
+  if (currentInvoiceId === null || currentInvoiceId === undefined || currentInvoiceId === '') return;
+  const inv = findInvoiceForWhatsApp(currentInvoiceId);
+  if (!inv) return showToast('ইনভয়েস খুঁজে পাওয়া যায়নি', 'error');
   try {
     sendWhatsAppMessage(inv);
   } catch (err) {

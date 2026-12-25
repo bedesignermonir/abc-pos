@@ -324,7 +324,8 @@ function renderPartnerDashboard() {
     salesList.innerHTML = partnerHistoryTxns.length
       ? '<div class="invoice-list partner-history-list">' + partnerHistoryTxns.map((txn, index) =>
         buildPartnerTxnRowHtml(txn, index, 'openPartnerHistoryTxn',
-          `<span class="partner-inv-tag">আমার অংশ ${formatMoney(txn.partnerShare)}</span>`)).join('') + '</div>'
+          `<span class="partner-inv-tag">আমার অংশ ${formatMoney(txn.partnerShare)}</span>`,
+          'sendPartnerHistoryTxnWhatsApp')).join('') + '</div>'
       : '<div class="empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
   }
   const expenseList = document.getElementById('partnerExpensesHistory');
@@ -746,8 +747,9 @@ function computePartnerRecordData(member, selectedDate) {
 }
 
 // ইনভয়েস-লিস্টের মতো এক সারি — ক্লিক করলে পপআপ মডালে আইটেমওয়ারি বিবরণ খোলে
-function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '') {
-  return `<button type="button" class="invoice-item partner-ledger-row" onclick="${openFnName}(${index})">
+function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '', waFnName = '') {
+  const waCall = waFnName ? `${waFnName}(${index})` : '';
+  return `<div class="invoice-item partner-ledger-row" role="button" tabindex="0" onclick="${openFnName}(${index})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();${openFnName}(${index});}">
     <div class="top">
       <div class="partner-ledger-row-main">
         <div class="inv-no">${escapeHtml(txn.invoiceNo || 'N/A')}</div>
@@ -761,7 +763,79 @@ function buildPartnerTxnRowHtml(txn, index, openFnName, extraTag = '') {
       <span class="partner-inv-tag ${txn.settled ? 'settled' : 'pending'}">${txn.handoverLabel}</span>
       ${extraTag}
     </div>
-  </button>`;
+    ${waCall ? `<div class="actions" onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">
+      <button type="button" style="background:#25d366;color:white;" onclick="event.stopPropagation();${waCall}">📱 WhatsApp</button>
+    </div>` : ''}
+  </div>`;
+}
+
+// পার্টনার/অ্যাডমিন — দুজনেই অ্যাডমিনের হুবহু একই WhatsApp বিল্ডার ও টেমপ্লেট ব্যবহার করে
+let activePartnerTxnWhatsApp = null;
+
+function buildPartnerWhatsAppInvoice(txn) {
+  if (!txn) return null;
+  const items = (Array.isArray(txn.items) ? txn.items : []).map(item => {
+    const qty = Math.max(0, safeNum(item.qty));
+    const price = Math.max(0, safeNum(item.price));
+    return {
+      name: String(item.name === undefined || item.name === null ? '' : item.name),
+      qty,
+      price,
+      total: Number((qty * price).toFixed(2)),
+      costPrice: Math.max(0, safeNum(item.costPrice))
+    };
+  });
+  const total = Math.max(0, safeNum(txn.total));
+  const hasSubtotal = txn.subtotal !== undefined && txn.subtotal !== null && txn.subtotal !== '';
+  const subtotal = Number((hasSubtotal ? safeNum(txn.subtotal) : total).toFixed(2));
+  const discount = Math.max(0, safeNum(txn.discount));
+  const hasDue = txn.dueAmount !== undefined && txn.dueAmount !== null && txn.dueAmount !== '';
+  const rawDue = hasDue ? safeNum(txn.dueAmount) : (txn.isDue ? total : 0);
+  const isDue = Boolean(txn.isDue) || rawDue > 0.001;
+  const dueAmount = isDue ? Number(Math.max(0, rawDue > 0.001 ? rawDue : total).toFixed(2)) : 0;
+  return {
+    invoiceNo: txn.invoiceNo || '',
+    customer: txn.customer || '',
+    phone: txn.phone || '',
+    items, subtotal, discount, total, dueAmount,
+    paymentType: isDue ? 'due' : 'cash',
+    paymentStatus: isDue ? 'due' : 'paid'
+  };
+}
+
+function sendPartnerTxnWhatsApp(txn) {
+  const inv = buildPartnerWhatsAppInvoice(txn);
+  if (!inv) return showToast('ইনভয়েসের তথ্য পাওয়া যায়নি।', 'error');
+  try {
+    // অ্যাডমিনের শেয়ার্ড বিল্ডার: একই টেমপ্লেট, বাকির ফরম্যাট ও সোশ্যাল হ্যান্ডেল (teamabccom)
+    sendWhatsAppMessage(inv);
+  } catch (err) {
+    console.error('sendPartnerTxnWhatsApp error:', err);
+    showToast('WhatsApp খোলা যায়নি', 'error');
+  }
+}
+
+function sendPartnerHistoryTxnWhatsApp(index) {
+  sendPartnerTxnWhatsApp(partnerHistoryTxns[Number(index)]);
+}
+
+function sendPartnerLedgerTxnWhatsApp(index) {
+  sendPartnerTxnWhatsApp(partnerLedgerTxns[Number(index)]);
+}
+
+function sendActivePartnerTxnWhatsApp() {
+  sendPartnerTxnWhatsApp(activePartnerTxnWhatsApp);
+}
+
+function buildPartnerWhatsAppInvoiceFromSale(sale) {
+  if (!sale) return null;
+  const savedPercent = sale.profitSharePercent !== undefined && sale.profitSharePercent !== null
+    ? sale.profitSharePercent
+    : (currentAccess && currentAccess.sharePercent !== undefined ? currentAccess.sharePercent : 40);
+  const sharePercent = Math.min(100, Math.max(0, safeNum(savedPercent)));
+  return buildPartnerWhatsAppInvoice(buildPartnerSaleTxn(sale, sharePercent, {
+    settled: Boolean(sale.settled)
+  }));
 }
 
 // বামে লেবেল/আইটেম, ডানে টাকার অঙ্ক — লম্বা তালিকাও পরিষ্কার থাকে
@@ -811,6 +885,7 @@ function openPartnerTxnModal(index) {
   if (!txn) return showToast('লেনদেনের তথ্য পাওয়া যায়নি।', 'error');
   const body = document.getElementById('partnerTxnBody');
   if (!body) return;
+  activePartnerTxnWhatsApp = txn;
   body.innerHTML = buildPartnerTxnModalHtml(txn);
   const modal = document.getElementById('partnerTxnModal');
   if (modal) modal.classList.add('active');
@@ -821,12 +896,14 @@ function openPartnerHistoryTxn(index) {
   if (!txn) return showToast('লেনদেনের তথ্য পাওয়া যায়নি।', 'error');
   const body = document.getElementById('partnerTxnBody');
   if (!body) return;
+  activePartnerTxnWhatsApp = txn;
   body.innerHTML = buildPartnerTxnModalHtml(txn);
   const modal = document.getElementById('partnerTxnModal');
   if (modal) modal.classList.add('active');
 }
 
 function closePartnerTxnModal() {
+  activePartnerTxnWhatsApp = null;
   const modal = document.getElementById('partnerTxnModal');
   if (modal) modal.classList.remove('active');
 }
@@ -847,7 +924,7 @@ function renderPartnerLedgerResult() {
   const data = computePartnerRecordData(member, partnerDetailState.date);
   partnerLedgerTxns = data.dateTransactions;
   const txnRows = partnerLedgerTxns.length
-    ? partnerLedgerTxns.map((txn, index) => buildPartnerTxnRowHtml(txn, index, 'openPartnerTxnModal')).join('')
+    ? partnerLedgerTxns.map((txn, index) => buildPartnerTxnRowHtml(txn, index, 'openPartnerTxnModal', '', 'sendPartnerLedgerTxnWhatsApp')).join('')
     : '<div class="partner-ledger-empty">এই তারিখে কোনো বিক্রির রেকর্ড নেই</div>';
   result.innerHTML = `<div class="partner-ledger-date-label">📅 ${formatDate(partnerDetailState.date)}-এর হিসাব</div>
     <div class="partner-ledger-txlist">${txnRows}</div>
@@ -939,8 +1016,8 @@ function renderPartnerDetail(uid) {
       <div class="partner-summary-cell partner-due-red-box"><span>পার্টনারের বকেয়া প্রাপ্য অংশ</span><strong>${formatMoney(data.partnerProfitDue)}</strong></div>
     </div>
     <div class="partner-summary-grid">
+      <div class="partner-summary-cell partner-due-red-box"><span>হস্তান্তর বাকি</span><strong>${formatMoney(data.pending)}</strong></div>
       <div class="partner-summary-cell"><span>প্রদান করা বাকি</span><strong>${formatMoney(data.partnerProfitDue)}</strong></div>
-      <div class="partner-summary-cell"><span>বর্তমান হস্তান্তর বাকি (পার্টনার → মালিক)</span><strong>${formatMoney(data.pending)}</strong></div>
     </div>
     <div class="partner-ledger-box">
       <div class="partner-ledger-head">
@@ -1211,13 +1288,13 @@ function renderAdminManagement() {
             <span>${escapeHtml(member.email || '')}</span>
           </div>
         </div>
-        <button type="button" class="partner-payout-due-btn" onclick="openPartnerDetail('${safeUid}')" title="পার্টনারের পাওনা বিবরণ দেখুন">
-          <span>প্রদান করা বাকি</span>
-          <strong>${formatMoney(data.partnerProfitDue)}</strong>
+        <button type="button" class="partner-payout-due-btn" onclick="openPartnerDetail('${safeUid}')" title="পার্টনার থেকে মালিকের হস্তান্তর বাকি দেখুন">
+          <span>হস্তান্তর বাকি</span>
+          <strong>${formatMoney(data.pending)}</strong>
         </button>
         <div class="partner-handover-row">
-          <span>বর্তমান হস্তান্তর বাকি (পার্টনার → মালিক)</span>
-          <strong>${formatMoney(data.pending)}</strong>
+          <span>প্রদান করা বাকি</span>
+          <strong>${formatMoney(data.partnerProfitDue)}</strong>
         </div>
         <div class="partner-record-summary">আইটেম ${toBnNum(data.itemCount)} · শেয়ার ${toBnNum(sharePercent)}% · অপারেশনাল ক্যাশ ${formatMoney(businessCashBalance)}</div>
         <div class="role-actions partner-record-actions">
