@@ -4,6 +4,7 @@
  */
 
 let partnerMemberSyncRunning = false;
+let partnerDetailState = { uid: '', date: '' };
 
 function refreshPartnerSaleCatalog() {
   const container = document.getElementById('partnerItemsContainer');
@@ -569,6 +570,416 @@ async function syncApprovedPartnersToMembers() {
   }
 }
 
+function getPartnerInitials(name, email) {
+  const source = String(name || email || 'পা').trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  const local = String(email || source).split('@')[0] || source;
+  return local.slice(0, 2).toUpperCase();
+}
+
+function buildPartnerAvatarHtml(member, extraClass = '') {
+  const name = (member && (member.displayName || member.email || member.uid)) || '';
+  const photo = String((member && member.photoURL) || '').trim();
+  const initials = getPartnerInitials(member && member.displayName, member && member.email);
+  return `<div class="partner-avatar ${extraClass}${photo ? '' : ' no-photo'}">${photo
+    ? `<img src="${escapeHtml(photo)}" alt="${escapeHtml(name)}" onerror="this.parentElement.classList.add('no-photo');this.remove();">`
+    : ''}<span class="partner-avatar-initials">${escapeHtml(initials)}</span></div>`;
+}
+
+function getEffectiveAdminPartners() {
+  const isPartnerRoleVal = roleVal => ['partner/staff', 'partner', 'staff']
+    .includes(String(roleVal || '').trim().toLowerCase());
+  const isActiveStatusVal = statusVal => String(statusVal || '').trim().toLowerCase() === 'active';
+  const membersByUid = new Map(adminMembers
+    .filter(member => isActiveStatusVal(member.status) && isPartnerRoleVal(member.role))
+    .map(member => [member.uid || member.id, member]));
+  const partnerProfilesByUid = new Map(adminUserProfiles
+    .filter(profile => profile.uid !== currentUserId
+      && String(profile.accountStatus || profile.status || '').trim().toLowerCase() === 'approved'
+      && isPartnerRoleVal(profile.role))
+    .map(profile => [profile.uid, profile]));
+  return [...new Set([...membersByUid.keys(), ...partnerProfilesByUid.keys()])]
+    .filter(Boolean)
+    .map(uid => {
+      const member = membersByUid.get(uid) || {};
+      const profile = partnerProfilesByUid.get(uid) || {};
+      return {
+        ...member,
+        uid,
+        displayName: member.displayName || profile.displayName || '',
+        email: member.email || profile.email || '',
+        photoURL: member.photoURL || profile.photoURL || '',
+        status: 'active',
+        role: member.role || profile.role || 'Partner/Staff',
+        sharePercent: member.sharePercent ?? profile.sharePercent ?? member.profitShare ?? 40
+      };
+    });
+}
+
+function findAdminPartner(uid) {
+  return getEffectiveAdminPartners().find(member => member.uid === uid) || null;
+}
+
+function mergePartnerRecordsList(primary, fallback, uid, sourceIdKey) {
+  const recordsById = new Map();
+  [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(fallback) ? fallback : [])]
+    .filter(record => record && record.partnerUid === uid)
+    .forEach(record => {
+      const recordId = record[sourceIdKey] || record.docId || record.id
+        || [record.date, record.invoiceNo || record.description || ''].join('-');
+      recordsById.set(String(recordId), {
+        ...record,
+        docId: record.docId || record[sourceIdKey] || String(recordId)
+      });
+    });
+  return [...recordsById.values()];
+}
+
+function computePartnerRecordData(member, selectedDate) {
+  const dateKey = selectedDate || localDateKey();
+  const sharePercent = Math.min(100, Math.max(0, safeNum(member.sharePercent ?? 40)));
+  const sales = mergePartnerRecordsList(adminPartnerSales, invoices, member.uid, 'sourcePartnerSaleId');
+  const expensesForPartner = mergePartnerRecordsList(adminPartnerExpenses, expenses, member.uid, 'sourcePartnerExpenseId');
+  const memberSettlements = adminSettlements.filter(settlement => settlement.partnerUid === member.uid);
+  const settledSales = new Set(memberSettlements.flatMap(settlement => settlement.salesIds || []));
+  const settledExpenses = new Set(memberSettlements.flatMap(settlement => settlement.expenseIds || []));
+  const unsettledSales = sales.filter(sale => !settledSales.has(sale.docId)
+    && sale.paymentType !== 'due' && safeNum(sale.dueAmount) <= 0);
+  const unsettledExpenses = expensesForPartner.filter(expense => !settledExpenses.has(expense.docId));
+  const allSalesAmount = sales.reduce((sum, sale) => sum + safeNum(sale.total), 0);
+  const partnerProfitEarned = Number(sales.reduce((sum, sale) =>
+    sum + calculatePartnerProfitShares(sale, sharePercent).partnerShare, 0).toFixed(2));
+  const partnerProfitPaid = Number(memberSettlements.reduce((sum, settlement) =>
+    sum + safeNum(settlement.partnerShare), 0).toFixed(2));
+  const partnerProfitDue = Math.max(0, Number((partnerProfitEarned - partnerProfitPaid).toFixed(2)));
+  const pending = Number(Math.max(0,
+    unsettledSales.reduce((sum, sale) =>
+      sum + safeNum(sale.total) - calculatePartnerProfitShares(sale, sharePercent).partnerShare, 0)
+    - unsettledExpenses.reduce((sum, expense) => sum + safeNum(expense.amount), 0)).toFixed(2));
+  const itemCount = sales.reduce((sum, sale) =>
+    sum + (sale.items || []).reduce((count, item) => count + safeNum(item.qty), 0), 0);
+
+  const memberDateSales = sales.filter(sale => localDateKey(sale.date) === dateKey);
+  const memberDateTotal = memberDateSales.reduce((sum, sale) => sum + safeNum(sale.total), 0);
+  const memberDatePartnerShare = memberDateSales.reduce((sum, sale) =>
+    sum + calculatePartnerProfitShares(sale, sharePercent).partnerShare, 0);
+  const memberDateOwnerShare = memberDateSales.reduce((sum, sale) =>
+    sum + calculatePartnerProfitShares(sale, sharePercent).ownerShare, 0);
+  const memberDateCustomerDue = memberDateSales.reduce((sum, sale) => sum + Math.max(0,
+    safeNum(sale.dueAmount !== undefined ? sale.dueAmount : sale.paymentType === 'due' ? sale.total : 0)), 0);
+  const memberDateUnsettledSales = memberDateSales.filter(sale => !settledSales.has(sale.docId)
+    && sale.paymentType !== 'due' && safeNum(sale.dueAmount) <= 0);
+  const memberDateUnsettledExpenses = expensesForPartner.filter(expense => localDateKey(expense.date) === dateKey
+    && !settledExpenses.has(expense.docId));
+  const memberDateHandoverDue = Number(Math.max(0,
+    memberDateUnsettledSales.reduce((sum, sale) =>
+      sum + safeNum(sale.total) - calculatePartnerProfitShares(sale, sharePercent).partnerShare, 0)
+    - memberDateUnsettledExpenses.reduce((sum, expense) => sum + safeNum(expense.amount), 0)).toFixed(2));
+  const dateDetails = memberDateSales.map(sale => `${escapeHtml(sale.customer || '')} (${escapeHtml(sale.phone || '')}): ${(sale.items || []).map(item => `${escapeHtml(item.name)} × ${toBnNum(item.qty)}`).join(', ')} · ${formatMoney(sale.total)} · ${sale.paymentType === 'due' ? 'বাকি ' + formatMoney(sale.dueAmount !== undefined ? sale.dueAmount : sale.total) : 'নগদ'}${settledSales.has(sale.docId) ? ' · হস্তান্তরিত' : ''}`).join('<br>');
+
+  return {
+    sales, expenses: expensesForPartner, settledSales, settledExpenses,
+    unsettledSales, unsettledExpenses, allSalesAmount,
+    partnerProfitEarned, partnerProfitPaid, partnerProfitDue, pending, itemCount,
+    memberDateSales, memberDateTotal, memberDatePartnerShare, memberDateOwnerShare,
+    memberDateCustomerDue, memberDateHandoverDue, dateDetails
+  };
+}
+
+function renderPartnerLedgerResult() {
+  const result = document.getElementById('partnerLedgerResult');
+  if (!result) return;
+  if (!partnerDetailState.uid || !partnerDetailState.date) {
+    result.innerHTML = '';
+    return;
+  }
+  const member = findAdminPartner(partnerDetailState.uid);
+  if (!member) {
+    result.innerHTML = '';
+    return;
+  }
+  const data = computePartnerRecordData(member, partnerDetailState.date);
+  result.innerHTML = `<div class="partner-ledger-date-label">📅 ${formatDate(partnerDetailState.date)}-এর হিসাব</div>
+    <div class="partner-ledger-metrics">
+      <div><span>মোট বিক্রি</span><strong>${formatMoney(data.memberDateTotal)}</strong></div>
+      <div><span>পার্টনারের লাভ</span><strong>${formatMoney(data.memberDatePartnerShare)}</strong></div>
+      <div><span>মালিকের অংশ</span><strong>${formatMoney(data.memberDateOwnerShare)}</strong></div>
+      <div><span>বাকি (Due)</span><strong>${formatMoney(data.memberDateCustomerDue)}</strong></div>
+      <div><span>হস্তান্তর বাকি</span><strong>${formatMoney(data.memberDateHandoverDue)}</strong></div>
+    </div>
+    <div class="partner-record-transactions">${data.dateDetails || 'এই তারিখে কোনো বিক্রির রেকর্ড নেই'}</div>`;
+}
+
+function requestPartnerLedgerDate() {
+  const row = document.getElementById('partnerLedgerDateRow');
+  if (row) row.hidden = false;
+  const input = document.getElementById('partnerLedgerDate');
+  if (!input) return;
+  try {
+    if (typeof input.showPicker === 'function') input.showPicker();
+    else input.focus();
+  } catch (error) {
+    try { input.focus(); } catch (focusError) { }
+  }
+}
+
+function onPartnerLedgerDateChange(value) {
+  partnerDetailState.date = value || '';
+  renderPartnerLedgerResult();
+}
+
+function renderPartnerDetail(uid) {
+  const member = findAdminPartner(uid);
+  if (!member) return;
+  const body = document.getElementById('partnerDetailBody');
+  if (!body) return;
+  const data = computePartnerRecordData(member, partnerDetailState.date || localDateKey());
+  const safeUid = escapeHtml(member.uid);
+  const sharePercent = Math.min(100, Math.max(0, safeNum(member.sharePercent ?? 40)));
+  const challengeText = escapeHtml(member.email || member.displayName || member.uid);
+  const disabled = (data.unsettledSales.length + data.unsettledExpenses.length) && !settlingPartnerIds.has(member.uid) ? '' : 'disabled';
+  const photo = String(member.photoURL || '').trim();
+  const hasDate = Boolean(partnerDetailState.date);
+  body.innerHTML = `<div class="partner-detail-body">
+    <div class="partner-detail-head">
+      ${buildPartnerAvatarHtml(member, 'partner-avatar-lg')}
+      <div class="partner-detail-identity">
+        <strong>${escapeHtml(member.displayName || member.email || member.uid)}</strong>
+        <span>${escapeHtml(member.email || '')}</span>
+      </div>
+    </div>
+    <div class="partner-detail-box">
+      <div class="partner-box-title">✏️ পার্টনারের নাম ও ছবি</div>
+      <div class="partner-field-row">
+        <label for="partnerNameInput-${safeUid}">নাম (শুধু নাম এডমিন পরিবর্তন করতে পারবেন)</label>
+        <div class="partner-input-action">
+          <input id="partnerNameInput-${safeUid}" type="text" maxlength="80" value="${escapeHtml(member.displayName || '')}" placeholder="পার্টনারের নাম">
+          <button type="button" onclick="savePartnerName('${safeUid}')">নাম সংরক্ষণ</button>
+        </div>
+      </div>
+      <div class="partner-field-row">
+        <label for="partnerEmailReadonly-${safeUid}">ইমেইল (পরিবর্তনযোগ্য নয়)</label>
+        <input id="partnerEmailReadonly-${safeUid}" class="partner-email-readonly" type="email" value="${escapeHtml(member.email || '')}" readonly aria-readonly="true" tabindex="-1">
+      </div>
+      <div class="partner-field-row">
+        <label>পার্টনারের ছবি</label>
+        <div class="partner-photo-actions">
+          <label class="partner-photo-upload-btn">📷 ছবি আপলোড<input type="file" accept="image/*" onchange="handlePartnerPhotoUpload('${safeUid}', this)" hidden></label>
+          ${photo ? `<button type="button" class="partner-photo-remove-btn" onclick="removePartnerPhoto('${safeUid}')">ছবি সরান</button>` : ''}
+          <span class="partner-photo-hint">ছবি না থাকলে নামের আদ্যক্ষর দেখানো হবে</span>
+        </div>
+      </div>
+    </div>
+    <div class="partner-share-box">
+      <div class="partner-share-head">
+        <div><span>পার্টনারের অংশ / শেয়ার হার</span><strong>${toBnNum(sharePercent)}%</strong></div>
+        <button type="button" class="mini-btn edit" onclick="editPartnerShare('${safeUid}')">✏️ এডিট</button>
+      </div>
+      <div id="partnerShareEditRow-${safeUid}" class="partner-share-edit" hidden>
+        <label>নতুন শেয়ার (%)<input id="share-${safeUid}" type="number" min="0" max="100" step="0.01" value="${sharePercent}"></label>
+        <button type="button" onclick="savePartnerShare('${safeUid}')">সংরক্ষণ</button>
+        <button type="button" class="btn-reset" onclick="cancelPartnerShareEdit('${safeUid}')">বাতিল</button>
+      </div>
+    </div>
+    <div class="partner-summary-grid">
+      <div class="partner-summary-cell"><span>এ পর্যন্ত মোট আয় / বিক্রি</span><strong>${formatMoney(data.allSalesAmount)}</strong></div>
+      <div class="partner-summary-cell"><span>পার্টনারের মোট প্রাপ্য অংশ</span><strong>${formatMoney(data.partnerProfitEarned)}</strong></div>
+      <div class="partner-summary-cell"><span>পার্টনার পেয়েছে / পরিশোধিত</span><strong>${formatMoney(data.partnerProfitPaid)}</strong></div>
+      <div class="partner-summary-cell partner-due-red-box"><span>পার্টনারের বকেয়া প্রাপ্য অংশ</span><strong>${formatMoney(data.partnerProfitDue)}</strong></div>
+    </div>
+    <div class="partner-summary-grid">
+      <div class="partner-summary-cell"><span>প্রদান করা বাকি</span><strong>${formatMoney(data.partnerProfitDue)}</strong></div>
+      <div class="partner-summary-cell"><span>বর্তমান হস্তান্তর বাকি (পার্টনার → মালিক)</span><strong>${formatMoney(data.pending)}</strong></div>
+    </div>
+    <div class="partner-ledger-box">
+      <div class="partner-ledger-head">
+        <div><strong>তারিখভিত্তিক লেনদেন</strong><span>ডিফল্টভাবে লেনদেন দেখানো হয় না। তারিখ বেছে নিলে সেই দিনের হিসাব দেখা যাবে।</span></div>
+        <button type="button" class="partner-ledger-btn" onclick="requestPartnerLedgerDate()">📅 লেনদেন দেখুন</button>
+      </div>
+      <div id="partnerLedgerDateRow" class="partner-ledger-date-row" ${hasDate ? '' : 'hidden'}>
+        <label for="partnerLedgerDate">তারিখ নির্বাচন করুন</label>
+        <input id="partnerLedgerDate" type="date" value="${escapeHtml(partnerDetailState.date || '')}" onchange="onPartnerLedgerDateChange(this.value)">
+      </div>
+      <div id="partnerLedgerResult"></div>
+    </div>
+    <div class="role-actions partner-detail-actions">
+      <button type="button" ${disabled} onclick="markPartnerPaid('${safeUid}')">বুঝে পেলাম / Mark as Paid</button>
+      <button type="button" class="mini-btn del delete-partner-button" data-partner-uid="${safeUid}" data-challenge="${challengeText}" ${deletingPartnerIds.has(member.uid) ? 'disabled' : ''}>ডিলিট পার্টনার</button>
+      <button type="button" class="btn-reset" onclick="closePartnerDetail()">বন্ধ</button>
+    </div>
+  </div>`;
+  body.querySelectorAll('.delete-partner-button').forEach(button => {
+    button.addEventListener('click', () => {
+      void deletePartnerAccount(button.dataset.partnerUid, button.dataset.challenge);
+    });
+  });
+  if (hasDate) renderPartnerLedgerResult();
+}
+
+function openPartnerDetail(uid) {
+  if (!isMasterAdmin()) return showToast('শুধু মাস্টার অ্যাডমিন পার্টনারের বিবরণ দেখতে পারবেন।', 'error');
+  const member = findAdminPartner(uid);
+  if (!member) return showToast('পার্টনারের তথ্য পাওয়া যায়নি।', 'error');
+  partnerDetailState = { uid, date: '' };
+  renderPartnerDetail(uid);
+  const modal = document.getElementById('partnerDetailModal');
+  if (modal) modal.classList.add('active');
+}
+
+function closePartnerDetail() {
+  partnerDetailState = { uid: '', date: '' };
+  const modal = document.getElementById('partnerDetailModal');
+  if (modal) modal.classList.remove('active');
+}
+
+function refreshPartnerDetailModal() {
+  const modal = document.getElementById('partnerDetailModal');
+  if (!modal || !modal.classList.contains('active') || !partnerDetailState.uid) return;
+  const member = findAdminPartner(partnerDetailState.uid);
+  if (!member) {
+    closePartnerDetail();
+    return;
+  }
+  renderPartnerDetail(partnerDetailState.uid);
+}
+
+function editPartnerShare(uid) {
+  const row = document.getElementById('partnerShareEditRow-' + uid);
+  if (!row) return;
+  row.hidden = false;
+  const input = document.getElementById('share-' + uid);
+  if (input) {
+    try { input.focus(); input.select(); } catch (error) { }
+  }
+}
+
+function cancelPartnerShareEdit(uid) {
+  const row = document.getElementById('partnerShareEditRow-' + uid);
+  if (row) row.hidden = true;
+}
+
+async function savePartnerName(uid) {
+  if (!isMasterAdmin()) return showToast('শুধু মাস্টার অ্যাডমিন পার্টনারের নাম পরিবর্তন করতে পারবেন।', 'error');
+  if (!navigator.onLine) return showToast('ইন্টারনেট নেই। নাম সংরক্ষণ করতে সংযোগ ফিরে এলে আবার চেষ্টা করুন।', 'error');
+  const input = document.getElementById('partnerNameInput-' + uid);
+  const name = input ? input.value.trim() : '';
+  if (!name) return showToast('পার্টনারের নাম দিন।', 'error');
+  if (name.length > 80) return showToast('নাম ৮০ অক্ষরের মধ্যে হতে হবে।', 'error');
+  try {
+    const now = new Date().toISOString();
+    const batch = db.batch();
+    // ইমেইল কখনো স্পর্শ করা হয় না — শুধু displayName আপডেট হয়
+    batch.set(getMembersRef().doc(uid), { displayName: name, updatedAt: now }, { merge: true });
+    const profile = adminUserProfiles.find(item => item.uid === uid);
+    if (profile) batch.set(getUserRef(uid), { displayName: name, updatedAt: now }, { merge: true });
+    await batch.commit();
+    const member = adminMembers.find(item => (item.uid || item.id) === uid);
+    if (member) member.displayName = name;
+    if (profile) profile.displayName = name;
+    showToast('পার্টনারের নাম সংরক্ষিত হয়েছে ✓');
+    renderAdminManagement();
+  } catch (error) {
+    showFirestoreOperationError(error, 'পার্টনারের নাম সংরক্ষণ হয়নি');
+  }
+}
+
+function compressPartnerImageFile(file, maxSize = 320, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    if (!file || !/^image\//i.test(file.type || '')) return reject(new Error('ছবি ফাইল বাছাই করুন।'));
+    if (file.size > 8 * 1024 * 1024) return reject(new Error('ছবির সাইজ ৮MB-এর কম হতে হবে।'));
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('ছবি পড়া যায়নি।'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('ছবিটি খোলা যায়নি।'));
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, maxSize / Math.max(img.width || 1, img.height || 1));
+          const width = Math.max(1, Math.round((img.width || 1) * scale));
+          const height = Math.max(1, Math.round((img.height || 1) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return reject(new Error('ছবি প্রক্রিয়া করা যায়নি।'));
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        } catch (error) {
+          reject(new Error('ছবি প্রক্রিয়া করা যায়নি।'));
+        }
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function tryUploadPartnerPhotoToStorage(uid, dataUrl) {
+  try {
+    if (typeof firebase === 'undefined' || !firebase.storage || typeof app === 'undefined') return '';
+    const storage = firebase.storage(app);
+    const ref = storage.ref('partners/' + uid + '/avatar_' + Date.now() + '.jpg');
+    await ref.putString(dataUrl, 'data_url');
+    return await ref.getDownloadURL();
+  } catch (error) {
+    console.warn('[partner] Storage upload failed, using compressed Firestore photo:', error && (error.code || error.message));
+    return '';
+  }
+}
+
+async function persistPartnerPhoto(uid, photoURL) {
+  const now = new Date().toISOString();
+  const batch = db.batch();
+  batch.set(getMembersRef().doc(uid), { photoURL, updatedAt: now }, { merge: true });
+  const profile = adminUserProfiles.find(item => item.uid === uid);
+  if (profile) batch.set(getUserRef(uid), { photoURL, updatedAt: now }, { merge: true });
+  await batch.commit();
+  const member = adminMembers.find(item => (item.uid || item.id) === uid);
+  if (member) member.photoURL = photoURL;
+  if (profile) profile.photoURL = photoURL;
+}
+
+async function handlePartnerPhotoUpload(uid, input) {
+  if (!isMasterAdmin()) return showToast('শুধু মাস্টার অ্যাডমিন পার্টনারের ছবি পরিবর্তন করতে পারবেন।', 'error');
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  if (!navigator.onLine) {
+    input.value = '';
+    return showToast('ইন্টারনেট নেই। ছবি আপলোড করতে সংযোগ ফিরে এলে আবার চেষ্টা করুন।', 'error');
+  }
+  showToast('ছবি আপলোড হচ্ছে...', 'loading');
+  try {
+    const dataUrl = await compressPartnerImageFile(file);
+    let photoURL = await tryUploadPartnerPhotoToStorage(uid, dataUrl);
+    const storedInStorage = Boolean(photoURL);
+    if (!photoURL) photoURL = dataUrl;
+    await persistPartnerPhoto(uid, photoURL);
+    showToast(storedInStorage
+      ? 'পার্টনারের ছবি আপলোড হয়েছে ✓'
+      : 'ছবি কম্প্রেস করে সেভ হয়েছে ✓');
+    renderAdminManagement();
+  } catch (error) {
+    showToast((error && error.message) || 'ছবি আপলোড হয়নি', 'error');
+  } finally {
+    input.value = '';
+  }
+}
+
+async function removePartnerPhoto(uid) {
+  if (!isMasterAdmin()) return showToast('শুধু মাস্টার অ্যাডমিন পার্টনারের ছবি পরিবর্তন করতে পারবেন।', 'error');
+  if (!navigator.onLine) return showToast('ইন্টারনেট নেই। ছবি সরাতে সংযোগ ফিরে এলে আবার চেষ্টা করুন।', 'error');
+  try {
+    await persistPartnerPhoto(uid, '');
+    showToast('পার্টনারের ছবি সরানো হয়েছে ✓');
+    renderAdminManagement();
+  } catch (error) {
+    showFirestoreOperationError(error, 'পার্টনারের ছবি সরানো হয়নি');
+  }
+}
+
 function renderAdminManagement() {
   if (!isMasterAdmin()) return;
 
@@ -629,135 +1040,48 @@ function renderAdminManagement() {
   // ★ পার্টনার তালিকা মার্জ: businesses/{tenantId}/members + users (case-insensitive)
   // — কোনো case-sensitive ফিল্টার বা broken compound query নেই, তাই অনুমোদিত
   // পার্টনার কখনো লুকানো থাকবে না ("blank list" bug fix)
-  const isPartnerRoleVal = roleVal => ['partner/staff', 'partner', 'staff']
-    .includes(String(roleVal || '').trim().toLowerCase());
-  const isActiveStatusVal = statusVal => String(statusVal || '').trim().toLowerCase() === 'active';
-  const membersByUid = new Map(adminMembers
-    .filter(member => isActiveStatusVal(member.status) && isPartnerRoleVal(member.role))
-    .map(member => [member.uid || member.id, member]));
-  const partnerProfilesByUid = new Map(adminUserProfiles
-    .filter(profile => profile.uid !== currentUserId
-      && String(profile.accountStatus || profile.status || '').trim().toLowerCase() === 'approved'
-      && isPartnerRoleVal(profile.role))
-    .map(profile => [profile.uid, profile]));
-  const effectiveMembers = [...new Set([...membersByUid.keys(), ...partnerProfilesByUid.keys()])]
-    .filter(Boolean)
-    .map(uid => {
-      const member = membersByUid.get(uid) || {};
-      const profile = partnerProfilesByUid.get(uid) || {};
-      return {
-        ...member,
-        uid,
-        displayName: member.displayName || profile.displayName || '',
-        email: member.email || profile.email || '',
-        status: 'active',
-        role: member.role || profile.role || 'Partner/Staff',
-        sharePercent: member.sharePercent ?? profile.sharePercent ?? member.profitShare ?? 40
-      };
-    });
+  const effectiveMembers = getEffectiveAdminPartners();
   const membersList = document.getElementById('adminPartnersList');
   if (membersList) {
     // প্রতি কার্ডে sales + expenses দুটো সোর্স থেকেই মার্জ করা হয় —
     // কোনো একটি কালেকশন ডেনাইড/খালি হলেও পার্টনার ব্ল্যাঙ্ক দেখাবে না
-    const mergePartnerRecords = (primary, fallback, uid, sourceIdKey) => {
-      const recordsById = new Map();
-      [...primary, ...fallback].filter(record => record.partnerUid === uid).forEach(record => {
-        const recordId = record[sourceIdKey] || record.docId || record.id
-          || [record.date, record.invoiceNo || record.description || ''].join('-');
-        recordsById.set(String(recordId), {
-          ...record,
-          docId: record.docId || record[sourceIdKey] || String(recordId)
-        });
-      });
-      return [...recordsById.values()];
-    };
-    const partnerSalesFor = uid => mergePartnerRecords(adminPartnerSales, invoices, uid, 'sourcePartnerSaleId');
-    const partnerExpensesFor = uid => mergePartnerRecords(adminPartnerExpenses, expenses, uid, 'sourcePartnerExpenseId');
-    const partnerRows = effectiveMembers.map(member => {
-      const sales = partnerSalesFor(member.uid);
-      const expenses = partnerExpensesFor(member.uid);
-      const memberSettlements = adminSettlements.filter(settlement => settlement.partnerUid === member.uid);
-      const settledSales = new Set(memberSettlements.flatMap(settlement => settlement.salesIds || []));
-      const settledExpenses = new Set(memberSettlements.flatMap(settlement => settlement.expenseIds || []));
-      const unsettledSales = sales.filter(sale => !settledSales.has(sale.docId)
-        && sale.paymentType !== 'due' && safeNum(sale.dueAmount) <= 0);
-      const unsettledExpenses = expenses.filter(expense => !settledExpenses.has(expense.docId));
-      const allSalesAmount = sales.reduce((sum, sale) => sum + safeNum(sale.total), 0);
-      const partnerProfitEarned = Number(sales.reduce((sum, sale) =>
-        sum + calculatePartnerProfitShares(sale, member.sharePercent ?? 40).partnerShare, 0).toFixed(2));
-      const partnerProfitPaid = Number(memberSettlements.reduce((sum, settlement) =>
-        sum + safeNum(settlement.partnerShare), 0).toFixed(2));
-      const partnerProfitDue = Math.max(0, Number((partnerProfitEarned - partnerProfitPaid).toFixed(2)));
-      const pending = Math.max(0,
-        unsettledSales.reduce((sum, sale) =>
-          sum + safeNum(sale.total) - calculatePartnerProfitShares(sale, member.sharePercent ?? 40).partnerShare, 0)
-        - unsettledExpenses.reduce((sum, expense) => sum + safeNum(expense.amount), 0));
-      const itemCount = sales.reduce((sum, sale) => sum + (sale.items || []).reduce((count, item) => count + safeNum(item.qty), 0), 0);
-
-      const memberDateSales = sales.filter(sale => localDateKey(sale.date) === selectedDate);
-      const memberDateTotal = memberDateSales.reduce((sum, s) => sum + safeNum(s.total), 0);
-      const memberDatePartnerShare = memberDateSales.reduce((sum, sale) =>
-        sum + calculatePartnerProfitShares(sale, member.sharePercent ?? 40).partnerShare, 0);
-      const memberDateOwnerShare = memberDateSales.reduce((sum, sale) =>
-        sum + calculatePartnerProfitShares(sale, member.sharePercent ?? 40).ownerShare, 0);
-      const memberDateCustomerDue = memberDateSales.reduce((sum, sale) => sum + Math.max(0,
-        safeNum(sale.dueAmount !== undefined ? sale.dueAmount : sale.paymentType === 'due' ? sale.total : 0)), 0);
-      const memberDateUnsettledSales = memberDateSales.filter(sale => !settledSales.has(sale.docId)
-        && sale.paymentType !== 'due' && safeNum(sale.dueAmount) <= 0);
-      const memberDateUnsettledExpenses = expenses.filter(expense => localDateKey(expense.date) === selectedDate
-        && !settledExpenses.has(expense.docId));
-      const memberDateHandoverDue = Number(Math.max(0,
-        memberDateUnsettledSales.reduce((sum, sale) =>
-          sum + safeNum(sale.total) - calculatePartnerProfitShares(sale, member.sharePercent ?? 40).partnerShare, 0)
-        - memberDateUnsettledExpenses.reduce((sum, expense) => sum + safeNum(expense.amount), 0)).toFixed(2));
-
-      const details = sales.map(sale => `${escapeHtml(sale.customer || '')} (${escapeHtml(sale.phone || '')}): ${(sale.items || []).map(item => `${escapeHtml(item.name)} × ${toBnNum(item.qty)}`).join(', ')} · ${formatMoney(sale.total)} · ${sale.paymentType === 'due' ? 'বাকি ' + formatMoney(sale.dueAmount !== undefined ? sale.dueAmount : sale.total) : 'নগদ'}${settledSales.has(sale.docId) ? ' · হস্তান্তরিত' : ''}`).join('<br>');
-      const disabled = unsettledSales.length + unsettledExpenses.length && !settlingPartnerIds.has(member.uid) ? '' : 'disabled';
+    membersList.innerHTML = effectiveMembers.length ? effectiveMembers.map(member => {
+      const data = computePartnerRecordData(member, selectedDate);
+      const sharePercent = Math.min(100, Math.max(0, safeNum(member.sharePercent ?? 40)));
+      const disabled = (data.unsettledSales.length + data.unsettledExpenses.length) && !settlingPartnerIds.has(member.uid) ? '' : 'disabled';
       const safeUid = escapeHtml(member.uid);
       const challengeText = escapeHtml(member.email || member.displayName || member.uid);
-      return `<article class="partner-record-card">
-        <div class="partner-record-heading">
-          <div class="partner-record-identity">
+      return `<article class="partner-record-card" data-partner-uid="${safeUid}">
+        <div class="partner-card-top">
+          ${buildPartnerAvatarHtml(member, 'partner-card-avatar')}
+          <div class="partner-card-identity">
             <strong>${escapeHtml(member.displayName || member.email || member.uid)}</strong>
             <span>${escapeHtml(member.email || '')}</span>
           </div>
-          <div class="partner-record-balance"><span>মোট হস্তান্তর বাকি</span><strong>${formatMoney(pending)}</strong></div>
         </div>
-        <div class="partner-record-summary">আইটেম ${toBnNum(itemCount)} · অপারেশনাল ক্যাশ ${formatMoney(businessCashBalance)}</div>
-        <div class="partner-financial-breakdown">
-          <div><span>পার্টনারের অংশ / শেয়ার হার</span><strong>${toBnNum(Math.min(100, Math.max(0, safeNum(member.sharePercent ?? 40))))}%</strong></div>
-          <div><span>এ পর্যন্ত মোট আয় / বিক্রি</span><strong>${formatMoney(allSalesAmount)}</strong></div>
-          <div><span>পার্টনারের মোট প্রাপ্য অংশ</span><strong>${formatMoney(partnerProfitEarned)}</strong></div>
-          <div><span>পার্টনার পেয়েছে / পরিশোধিত</span><strong>${formatMoney(partnerProfitPaid)}</strong></div>
-          <div><span>পার্টনারের বকেয়া প্রাপ্য অংশ</span><strong>${formatMoney(partnerProfitDue)}</strong></div>
-          <div><span>বর্তমান হস্তান্তর বাকি (পার্টনার → মালিক)</span><strong>${formatMoney(pending)}</strong></div>
+        <button type="button" class="partner-payout-due-btn" onclick="openPartnerDetail('${safeUid}')" title="পার্টনারের পাওনা বিবরণ দেখুন">
+          <span>প্রদান করা বাকি</span>
+          <strong>${formatMoney(data.partnerProfitDue)}</strong>
+        </button>
+        <div class="partner-handover-row">
+          <span>বর্তমান হস্তান্তর বাকি (পার্টনার → মালিক)</span>
+          <strong>${formatMoney(data.pending)}</strong>
         </div>
-        <details class="partner-date-details">
-          <summary>📅 ${formatDate(selectedDate)}-এর হিসাব ও লেনদেন দেখুন</summary>
-          <div class="partner-date-metrics">
-            <div>বিক্রি<strong>${formatMoney(memberDateTotal)}</strong></div>
-            <div>পার্টনারের লাভ<strong>${formatMoney(memberDatePartnerShare)}</strong></div>
-            <div>মালিকের অংশ<strong>${formatMoney(memberDateOwnerShare)}</strong></div>
-            <div>কাস্টমারের বাকি<strong>${formatMoney(memberDateCustomerDue)}</strong></div>
-            <div>হস্তান্তর বাকি<strong>${formatMoney(memberDateHandoverDue)}</strong></div>
-          </div>
-          <div class="partner-record-transactions">${details || 'নতুন কোনো বিক্রি নেই'}</div>
-        </details>
+        <div class="partner-record-summary">আইটেম ${toBnNum(data.itemCount)} · শেয়ার ${toBnNum(sharePercent)}% · অপারেশনাল ক্যাশ ${formatMoney(businessCashBalance)}</div>
         <div class="role-actions partner-record-actions">
-          <label>লাভের ভাগ % <input id="share-${escapeHtml(member.uid)}" type="number" min="0" max="100" value="${Math.min(100, Math.max(0, safeNum(member.sharePercent ?? 40)))}"></label>
-          <button type="button" ${deletingPartnerIds.has(member.uid) ? 'disabled' : ''} onclick="savePartnerShare('${safeUid}')">ভাগ সংরক্ষণ</button>
+          <button type="button" class="partner-details-btn" onclick="openPartnerDetail('${safeUid}')">📄 বিস্তারিত</button>
           <button type="button" ${disabled} onclick="markPartnerPaid('${safeUid}')">বুঝে পেলাম / Mark as Paid</button>
           <button type="button" class="mini-btn del delete-partner-button" data-partner-uid="${safeUid}" data-challenge="${challengeText}" ${deletingPartnerIds.has(member.uid) ? 'disabled' : ''}>ডিলিট পার্টনার</button>
         </div>
       </article>`;
-    });
-    membersList.innerHTML = partnerRows.length ? partnerRows.join('') : '<div class="empty">কোনো সক্রিয় পার্টনার নেই</div>';
+    }).join('') : '<div class="empty">কোনো সক্রিয় পার্টনার নেই</div>';
     membersList.querySelectorAll('.delete-partner-button').forEach(button => {
       button.addEventListener('click', () => {
         void deletePartnerAccount(button.dataset.partnerUid, button.dataset.challenge);
       });
     });
   }
+  refreshPartnerDetailModal();
 }
 
 async function approveAccount(uid) {
@@ -805,12 +1129,19 @@ async function savePartnerShare(uid) {
   const percent = safeNum(input && input.value);
   if (percent < 0 || percent > 100) return showToast('লাভের ভাগ ০ থেকে ১০০-এর মধ্যে হতে হবে।', 'error');
   try {
-    await getMembersRef().doc(uid).update({
-      sharePercent: percent, ownerSharePercent: 100 - percent, updatedAt: new Date().toISOString()
-    });
+    const now = new Date().toISOString();
+    const batch = db.batch();
+    batch.set(getMembersRef().doc(uid), {
+      sharePercent: percent, ownerSharePercent: 100 - percent, updatedAt: now
+    }, { merge: true });
     const profile = adminUserProfiles.find(item => item.uid === uid);
-    if (profile) await getUserRef(uid).update({ sharePercent: percent, ownerSharePercent: 100 - percent });
+    if (profile) batch.set(getUserRef(uid), { sharePercent: percent, ownerSharePercent: 100 - percent }, { merge: true });
+    await batch.commit();
+    const member = adminMembers.find(item => (item.uid || item.id) === uid);
+    if (member) { member.sharePercent = percent; member.ownerSharePercent = 100 - percent; }
+    if (profile) { profile.sharePercent = percent; profile.ownerSharePercent = 100 - percent; }
     showToast('লাভের ভাগ সংরক্ষিত হয়েছে ✓');
+    renderAdminManagement();
   } catch (error) {
     showFirestoreOperationError(error, 'লাভের ভাগ সংরক্ষণ হয়নি');
   }

@@ -615,6 +615,7 @@ function customerOutstandingInvoices(name, phone, excludeId) {
     const invName = String(inv.customer === undefined || inv.customer === null ? '' : inv.customer).trim().toLowerCase();
     const matchesByPhone = Boolean(phoneKey && invPhone === phoneKey);
     const matchesByName = Boolean(nameKey && invName === nameKey && (!phoneKey || !invPhone));
+    if (!isDueInvoiceVisibleToCurrentUser(inv)) return false;
     return matchesByPhone || matchesByName;
   }).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
 }
@@ -1570,6 +1571,7 @@ function renderInvoices() {
     return;
   }
 
+  const isPartnerAccount = currentAccess.role === 'Partner/Staff';
   list.innerHTML = filtered.map(inv => `
 <div class="invoice-item" onclick="viewInvoice(${inv.id})">
   <div class="top">
@@ -1582,9 +1584,9 @@ function renderInvoices() {
   <div class="meta">${formatDate(inv.date)} ${inv.phone ? '• 📱 ' + inv.phone : ''}</div>
   <div class="actions" onclick="event.stopPropagation()">
     <button style="background:#25d366;color:white;" onclick="quickResend(${inv.id})">📱 WhatsApp</button>
-    <button style="background:#f59e0b;color:white;" onclick="editInvoice(${inv.id})">✏️ এডিট</button>
+    ${isPartnerAccount ? '' : `<button style="background:#f59e0b;color:white;" onclick="editInvoice(${inv.id})">✏️ এডিট</button>`}
     <button style="background:#3b82f6;color:white;" onclick="printInvoice(${inv.id})">🖨️ প্রিন্ট</button>
-    <button style="background:#ef4444;color:white;" onclick="deleteInvoice(${inv.id})">🗑️</button>
+    ${isPartnerAccount ? '' : `<button style="background:#ef4444;color:white;" onclick="deleteInvoice(${inv.id})">🗑️</button>`}
   </div>
 </div>
   `).join('');
@@ -1615,10 +1617,26 @@ function invoiceDueAmount(inv) {
   return 0;
 }
 
+// পার্টনার অ্যাকাউন্টে শুধু নিজের তৈরি/দেওয়া বাকি দেখা যায়; অ্যাডমিন সব বাকি দেখে
+function isPartnerDueScoped() {
+  return Boolean(currentAccess && currentAccess.role === 'Partner/Staff');
+}
+
+function isDueInvoiceVisibleToCurrentUser(inv) {
+  if (!inv) return false;
+  if (!isPartnerDueScoped()) return true;
+  const uid = currentUserId;
+  if (!uid) return false;
+  return inv.partnerUid === uid
+    || inv.createdByUid === uid
+    || inv.createdBy === uid
+    || inv.sourcePartnerUid === uid;
+}
+
 // বাকি থাকা ইনভয়েসগুলো নতুন থেকে পুরোনো ক্রমে
 function getDueInvoices() {
   return invoices
-    .filter(inv => invoiceDueAmount(inv) > 0.001)
+    .filter(inv => invoiceDueAmount(inv) > 0.001 && isDueInvoiceVisibleToCurrentUser(inv))
     .slice()
     .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
 }
@@ -2017,6 +2035,7 @@ function sendGroupDueReminder(index) {
 }
 
 function editInvoice(id) {
+  if (currentAccess.role === 'Partner/Staff') return showToast('পার্টনার অ্যাকাউন্ট থেকে ইনভয়েস এডিট করা যাবে না।', 'error');
   const inv = invoices.find(i => i.id === id);
   if (!inv) return showToast('ইনভয়েস খুঁজে পাওয়া যায়নি', 'error');
 
@@ -2128,6 +2147,7 @@ function closeInvoiceModal() {
 }
 
 async function deleteInvoice(id) {
+  if (currentAccess.role === 'Partner/Staff') return showToast('পার্টনার অ্যাকাউন্ট থেকে ইনভয়েস ডিলিট করা যাবে না।', 'error');
   if (!confirm('এই ইনভয়েসটি মুছে ফেলবেন?')) return;
 
   try {

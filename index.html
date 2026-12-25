@@ -25,6 +25,7 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-analytics-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js"></script>
   <style>
     * {
       margin: 0;
@@ -878,6 +879,441 @@
     .partner-record-actions {
       padding-top: 4px;
       border-top: 1px solid var(--gray-100);
+    }
+
+    .partner-card-grid {
+      grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+      gap: 14px;
+      align-items: start;
+    }
+
+    .partner-card-top {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .partner-card-identity {
+      display: grid;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .partner-card-identity strong {
+      color: var(--dark);
+      font-size: 15px;
+      overflow-wrap: anywhere;
+    }
+
+    .partner-card-identity span {
+      color: var(--gray-500);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    .partner-avatar {
+      position: relative;
+      display: grid;
+      place-items: center;
+      flex: 0 0 auto;
+      width: 52px;
+      height: 52px;
+      border-radius: 50%;
+      overflow: hidden;
+      background: linear-gradient(135deg, var(--dark-2), var(--dark));
+      color: #fff;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: .5px;
+      border: 2px solid #e2e8f0;
+    }
+
+    .partner-avatar-lg {
+      width: 68px;
+      height: 68px;
+      font-size: 22px;
+    }
+
+    .partner-avatar img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .partner-avatar .partner-avatar-initials {
+      display: none;
+    }
+
+    .partner-avatar.no-photo .partner-avatar-initials {
+      display: block;
+    }
+
+    .partner-payout-due-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #fca5a5;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #fef2f2, #fee2e2);
+      color: #991b1b;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .partner-payout-due-btn strong {
+      font-size: 17px;
+      color: #b91c1c;
+    }
+
+    .partner-payout-due-btn:hover {
+      border-color: #f87171;
+    }
+
+    .partner-handover-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 11px;
+      border: 1px solid var(--gray-200);
+      border-radius: 9px;
+      background: #fff;
+      font-size: 12px;
+      color: var(--gray-700, #475569);
+    }
+
+    .partner-handover-row strong {
+      color: var(--dark);
+      font-size: 14px;
+    }
+
+    .partner-details-btn {
+      background: var(--dark-2) !important;
+      color: #fff !important;
+    }
+
+    .partner-detail-body {
+      display: grid;
+      gap: 14px;
+    }
+
+    .partner-detail-head {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .partner-detail-identity {
+      display: grid;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .partner-detail-identity strong {
+      color: var(--dark);
+      font-size: 17px;
+      overflow-wrap: anywhere;
+    }
+
+    .partner-detail-identity span {
+      color: var(--gray-500);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    .partner-detail-box,
+    .partner-share-box,
+    .partner-ledger-box {
+      display: grid;
+      gap: 10px;
+      padding: 13px;
+      border: 1px solid var(--gray-200);
+      border-radius: 12px;
+      background: #fff;
+    }
+
+    .partner-box-title {
+      color: var(--dark-2);
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .partner-field-row {
+      display: grid;
+      gap: 5px;
+    }
+
+    .partner-field-row label {
+      color: var(--gray-500);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .partner-field-row input,
+    .partner-share-edit input,
+    .partner-ledger-date-row input {
+      width: 100%;
+      padding: 9px 10px;
+      border: 1px solid var(--gray-200);
+      border-radius: 8px;
+      font: inherit;
+      font-size: 13px;
+    }
+
+    .partner-input-action {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .partner-input-action input {
+      flex: 1 1 180px;
+    }
+
+    .partner-input-action button,
+    .partner-share-edit button,
+    .partner-ledger-btn {
+      padding: 9px 12px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: var(--primary-dark);
+      color: #fff;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .partner-email-readonly,
+    .partner-field-row input[readonly] {
+      background: var(--gray-100);
+      color: var(--gray-500);
+      cursor: not-allowed;
+    }
+
+    .partner-photo-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .partner-photo-upload-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px;
+      border: 1px solid var(--dark-2);
+      border-radius: 8px;
+      color: var(--dark-2);
+      background: #eff6ff;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .partner-photo-remove-btn {
+      padding: 8px 10px;
+      border: 1px solid #fca5a5;
+      border-radius: 8px;
+      background: #fef2f2;
+      color: #b91c1c;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .partner-photo-hint {
+      color: var(--gray-500);
+      font-size: 11px;
+    }
+
+    .partner-share-box {
+      background: linear-gradient(145deg, #f0fdf4, #fff);
+      border-color: #bbf7d0;
+    }
+
+    .partner-share-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .partner-share-head > div {
+      display: grid;
+      gap: 2px;
+    }
+
+    .partner-share-head span {
+      color: var(--gray-500);
+      font-size: 11px;
+    }
+
+    .partner-share-head strong {
+      color: #047857;
+      font-size: 20px;
+    }
+
+    .partner-share-edit {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .partner-share-edit[hidden],
+    .partner-ledger-date-row[hidden] {
+      display: none;
+    }
+
+    .partner-share-edit label {
+      flex: 1 1 150px;
+      display: grid;
+      gap: 4px;
+      color: var(--gray-500);
+      font-size: 11px;
+    }
+
+    .partner-share-edit .btn-reset,
+    .partner-detail-actions .btn-reset {
+      background: var(--gray-100);
+      color: var(--gray-700);
+      border: 1px solid var(--gray-200);
+    }
+
+    .partner-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .partner-summary-cell {
+      display: grid;
+      gap: 4px;
+      padding: 11px;
+      border: 1px solid var(--gray-200);
+      border-radius: 10px;
+      background: #fff;
+    }
+
+    .partner-summary-cell span {
+      color: var(--gray-500);
+      font-size: 11px;
+    }
+
+    .partner-summary-cell strong {
+      color: var(--dark);
+      font-size: 16px;
+      overflow-wrap: anywhere;
+    }
+
+    .partner-summary-cell.partner-due-red-box {
+      background: #fef2f2;
+      border-color: #f87171;
+      box-shadow: inset 0 0 0 1px rgba(248, 113, 113, .25);
+    }
+
+    .partner-due-red-box span {
+      color: #991b1b;
+      font-weight: 700;
+    }
+
+    .partner-due-red-box strong {
+      color: #dc2626;
+    }
+
+    .partner-ledger-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .partner-ledger-head > div {
+      display: grid;
+      gap: 3px;
+      min-width: 0;
+      flex: 1 1 190px;
+    }
+
+    .partner-ledger-head strong {
+      color: var(--dark-2);
+      font-size: 13px;
+    }
+
+    .partner-ledger-head span {
+      color: var(--gray-500);
+      font-size: 11px;
+      line-height: 1.5;
+    }
+
+    .partner-ledger-date-row {
+      display: grid;
+      gap: 5px;
+    }
+
+    .partner-ledger-date-row label {
+      color: var(--gray-500);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .partner-ledger-date-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--dark-2);
+    }
+
+    .partner-ledger-metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .partner-ledger-metrics > div {
+      display: grid;
+      gap: 3px;
+      padding: 9px;
+      border-radius: 8px;
+      background: var(--gray-50);
+    }
+
+    .partner-ledger-metrics span {
+      color: var(--gray-500);
+      font-size: 11px;
+    }
+
+    .partner-ledger-metrics strong {
+      color: var(--dark);
+      font-size: 13px;
+    }
+
+    .partner-detail-actions {
+      padding-top: 4px;
+      border-top: 1px solid var(--gray-100);
+    }
+
+    @media (max-width: 600px) {
+      .partner-card-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .partner-summary-grid {
+        grid-template-columns: 1fr;
+      }
     }
 
     .metric-strip.admin-core-metrics {
@@ -3350,7 +3786,7 @@
         </div>
         <div class="role-panel">
           <h3>পার্টনার ও পাওনা</h3>
-          <div id="adminPartnersList" class="role-list"></div>
+          <div id="adminPartnersList" class="role-list partner-card-grid"></div>
         </div>
       </section>
 
@@ -4075,6 +4511,15 @@
     </div>
   </div>
 
+  <div class="modal" id="partnerDetailModal" role="dialog" aria-modal="true" aria-labelledby="partnerDetailTitle">
+    <div class="modal-content" style="max-width:640px;">
+      <button type="button" class="modal-close-button" onclick="closePartnerDetail()" aria-label="বন্ধ করুন"
+        title="বন্ধ করুন">×</button>
+      <h2 id="partnerDetailTitle">🤝 পার্টনার বিবরণ</h2>
+      <div id="partnerDetailBody"></div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <div class="loading-overlay" id="loadingOverlay">
@@ -4084,14 +4529,14 @@
     </div>
   </div>
 
-    <script src="./js/utils.js?v=20261222b"></script>
-  <script src="./js/firebase-service.js?v=20261222b"></script>
-  <script src="./js/auth.js?v=20261222b"></script>
-  <script src="./js/dashboard.js?v=20261222b"></script>
-  <script src="./js/pos.js?v=20261222b"></script>
-  <script src="./js/finance.js?v=20261222b"></script>
-  <script src="./js/partner.js?v=20261222b"></script>
-  <script src="./js/app.js?v=20261222b"></script>
+    <script src="./js/utils.js?v=20261225a"></script>
+  <script src="./js/firebase-service.js?v=20261225a"></script>
+  <script src="./js/auth.js?v=20261225a"></script>
+  <script src="./js/dashboard.js?v=20261225a"></script>
+  <script src="./js/pos.js?v=20261225a"></script>
+  <script src="./js/finance.js?v=20261225a"></script>
+  <script src="./js/partner.js?v=20261225a"></script>
+  <script src="./js/app.js?v=20261225a"></script>
 </body>
 
 </html>
